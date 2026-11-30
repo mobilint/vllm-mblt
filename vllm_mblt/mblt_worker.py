@@ -3,9 +3,9 @@ import math
 import os
 import statistics
 import time
+from contextlib import closing
 from dataclasses import dataclass, replace
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Hashable, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Dict, Hashable, Iterator, List, Optional, Sequence
 
 import numpy as np
 import torch
@@ -42,7 +42,6 @@ from vllm_mblt.data_parallel import (
 )
 from vllm_mblt.eagle3_runtime import Eagle3Runner, is_eagle3_model
 from vllm_mblt.encoder_cache import EncodedVisionItem, EncoderOutputCache
-from vllm_mblt.encoder_diagnostic import install_encoder_probe, remove_encoder_probe
 from vllm_mblt.host_threads import apply_engine_host_thread_defaults
 from vllm_mblt.mblt_platform import resolve_model_max_batch_size, resolve_static_image_position
 from vllm_mblt.models.modeling_vl_utils import QWEN3_VL_MAX_VISION_TOKENS
@@ -286,8 +285,8 @@ class NormalBatchChunkState:
     last_token_logits: Optional[np.ndarray] = None
 
 
-def _prefix_cache_config_value(config: object, name: str) -> object:
-    """Read a prefix-cache setting from the model loader extra config or the model kwargs/overrides."""
+def _worker_config_value(config: object, name: str) -> object:
+    """Read a worker setting from the model loader extra config or the model kwargs/overrides."""
     for root in (
         getattr(getattr(config, "load_config", None), "model_loader_extra_config", None),
         getattr(config, "model_loader_extra_config", None),
@@ -334,11 +333,28 @@ def _resolve_encoder_cache_max_host_mib() -> int:
         return DEFAULT_ENCODER_CACHE_MAX_HOST_MIB
 
 
+def _resolve_vision_encoder_setting(config: object, env_name: str, key: str, default: int, minimum: int) -> int:
+    """Read an integer image-encoder call setting: the ``env_name`` variable, else ``key`` in the loader config."""
+    value = os.getenv(env_name)
+    if value is None:
+        value = _worker_config_value(config, key)
+    if value in (None, ""):
+        return default
+    try:
+        resolved = int(value)
+    except (TypeError, ValueError):
+        resolved = None
+    if resolved is None or isinstance(value, bool) or resolved < minimum:
+        logger.warning("Ignoring %s=%r: expected an integer >= %d. Using %d.", key, value, minimum, default)
+        return default
+    return resolved
+
+
 def _resolve_prefix_cache_max_host_mib(config: object) -> int:
     """Host memory (MiB) finished-request prefix snapshots may take: ``VLLM_MBLT_PREFIX_CACHE_MAX_HOST_MIB``."""
     value = os.getenv("VLLM_MBLT_PREFIX_CACHE_MAX_HOST_MIB")
     if value is None:
-        value = _prefix_cache_config_value(config, "prefix_cache_max_host_mib")
+        value = _worker_config_value(config, "prefix_cache_max_host_mib")
     try:
         return DEFAULT_PREFIX_CACHE_MAX_HOST_MIB if value in (None, "") else max(0, int(value))
     except (TypeError, ValueError):
@@ -358,7 +374,7 @@ def _resolve_prefix_cache_host_offload(config: object) -> bool:
     """
     value = os.getenv("VLLM_MBLT_PREFIX_CACHE_HOST_OFFLOAD")
     if value is None:
-        value = _prefix_cache_config_value(config, "prefix_cache_host_offload")
+        value = _worker_config_value(config, "prefix_cache_host_offload")
     if value is None or value == "":
         return False
     if isinstance(value, bool):
@@ -399,12 +415,12 @@ class PrefixCacheCostModel:
     def from_config(cls, config: object, *, block_size: int) -> "PrefixCacheCostModel":
         auto_value = os.getenv("VLLM_MBLT_PREFIX_CACHE_AUTO_THRESHOLD")
         if auto_value is None:
-            auto_value = _prefix_cache_config_value(config, "prefix_cache_auto_threshold")
+            auto_value = _worker_config_value(config, "prefix_cache_auto_threshold")
         auto_enabled = True if auto_value is None else str(auto_value) not in {"0", "false", "FALSE", "False"}
 
         manual_value = os.getenv("VLLM_MBLT_PREFIX_CACHE_MIN_HIT_TOKENS")
         if manual_value is None:
-            manual_value = _prefix_cache_config_value(config, "prefix_cache_min_hit_tokens")
+            manual_value = _worker_config_value(config, "prefix_cache_min_hit_tokens")
         try:
             manual_min_hit_tokens = None if manual_value in (None, "") else int(manual_value)
         except (TypeError, ValueError):
@@ -412,7 +428,7 @@ class PrefixCacheCostModel:
 
         margin_value = os.getenv("VLLM_MBLT_PREFIX_CACHE_LOAD_MARGIN")
         if margin_value is None:
-            margin_value = _prefix_cache_config_value(config, "prefix_cache_load_margin")
+            margin_value = _worker_config_value(config, "prefix_cache_load_margin")
         try:
             margin = cls.DEFAULT_MARGIN if margin_value in (None, "") else float(margin_value)
         except (TypeError, ValueError):
@@ -558,6 +574,12 @@ class MbltWorker(WorkerBase):
     eagle3_runner: Optional[Eagle3Runner] = None
     # Paces execute_dummy_batch under data parallel; built on the first model step.
     _idle_step_pacer: Optional[IdleStepPacer] = None
+    # Opt-in concurrent image encoder calls; without a pool, images are encoded on the worker thread as before.
+    _vision_call_pool: Optional[VisionEncoderCallPool] = None
+    _vision_images_per_call = 0
+    _vision_pending_pixel_bytes = _VISION_BATCH_MAX_PIXEL_BYTES
+    # Image grids already encoded once on the worker thread; calls of other grids are not overlapped yet.
+    _vision_warmed_grids: frozenset = frozenset()
 
     def __init__(
         self,
@@ -595,15 +617,7 @@ class MbltWorker(WorkerBase):
             block_size=self._kv_block_size(),
         )
         self.encoder_output_cache = EncoderOutputCache(_resolve_encoder_cache_max_host_mib() * 1024 * 1024)
-        self._vision_call_pool = VisionEncoderCallPool(int(os.getenv("VLLM_MBLT_ENCODER_THREADS", "1")))
-        pending_pixel_mib = int(os.getenv("VLLM_MBLT_ENCODER_PENDING_PIXEL_MIB", "64"))
-        if pending_pixel_mib not in (64, 128, 256):
-            raise ValueError("VLLM_MBLT_ENCODER_PENDING_PIXEL_MIB must be 64, 128, or 256")
-        self._vision_pending_pixel_budget_bytes = pending_pixel_mib * 1024 * 1024
-        self._vision_group_images = int(os.getenv("VLLM_MBLT_ENCODER_GROUP_IMAGES", "0"))
-        if self._vision_group_images < 0:
-            raise ValueError("VLLM_MBLT_ENCODER_GROUP_IMAGES must be non-negative")
-        self._vision_thread_warmed = False
+        self._configure_vision_encoder_calls()
         self.sampler = Sampler(logprobs_mode="raw_logits")
         self.sampler.topk_topp_sampler = HostTopKTopPSampler(logprobs_mode="raw_logits")
         self.empty_logits_processors = LogitsProcessors(None)
@@ -1409,39 +1423,36 @@ class MbltWorker(WorkerBase):
         fingerprint = cls._multimodal_feature_content_fingerprint(feature)
         return (kind, identifier, fingerprint) if fingerprint is not None else None
 
-    def _run_vision_encoder(self, kind: str, features: Sequence[MultiModalFeatureSpec]) -> list[EncodedVisionItem]:
-        pool = getattr(self, "_vision_call_pool", None)
-        group_images = getattr(self, "_vision_group_images", 0)
-        if pool is None or (pool.worker_count == 1 and group_images == 0) or len(features) <= 1:
-            result = self._run_vision_encoder_group(kind, features)
-            self._vision_thread_warmed = True
-            return result
-        # Only image calls are enabled initially: video frame/state reentrancy is a separate contract.
-        if kind != "image":
-            return self._run_vision_encoder_group(kind, features)
-        visual = getattr(getattr(self.model, "model", None), "visual", None)
-        if visual is None:
-            raise RuntimeError("threaded encoder requires an explicit vision model")
-        native_mode = str(visual.get_mxq_model().get_core_mode())
-        frontend_mode = getattr(getattr(visual, "npu_backend", None), "core_mode", None)
-        if native_mode == "CoreMode.Multi" and frontend_mode != "multi":
-            raise ValueError("threaded Multi encoder requires explicit vision_core_mode='multi'")
-        images_per_call = group_images or (4 if native_mode == "CoreMode.Multi" else 1)
-        groups = [features[start : start + images_per_call] for start in range(0, len(features), images_per_call)]
-        result: list[EncodedVisionItem] = []
-        if not getattr(self, "_vision_thread_warmed", False):
-            # Resolve lazy frontend layout caches once, before concurrent model calls.
-            result.extend(self._run_vision_encoder_group(kind, groups[0]))
-            self._vision_thread_warmed = True
-            groups = groups[1:]
-        encoded_groups = pool.encode_in_input_order(groups, lambda group: self._run_vision_encoder_group(kind, group))
-        result.extend(item for group in encoded_groups for item in group)
-        return result
+    def _configure_vision_encoder_calls(self) -> None:
+        """Set up concurrent image encoder calls when configured; by default images are encoded on this thread."""
+        threads = _resolve_vision_encoder_setting(
+            self.vllm_config, "VLLM_MBLT_ENCODER_THREADS", "vision_encoder_threads", 1, 1
+        )
+        images_per_call = _resolve_vision_encoder_setting(
+            self.vllm_config, "VLLM_MBLT_ENCODER_IMAGES_PER_CALL", "vision_encoder_images_per_call", 0, 0
+        )
+        pending_pixel_mib = _resolve_vision_encoder_setting(
+            self.vllm_config,
+            "VLLM_MBLT_ENCODER_PENDING_PIXEL_MIB",
+            "vision_encoder_pending_pixel_mib",
+            _VISION_BATCH_MAX_PIXEL_BYTES // (1024 * 1024),
+            1,
+        )
+        if threads == 1 and images_per_call == 0:
+            return
+        self._vision_call_pool = VisionEncoderCallPool(threads)
+        self._vision_images_per_call = images_per_call
+        self._vision_pending_pixel_bytes = pending_pixel_mib * 1024 * 1024
+        logger.info(
+            "[mblt-init] image encoder: up to %d concurrent call(s), %s image(s) per call, %d MiB pending pixels",
+            threads,
+            images_per_call or "auto",
+            pending_pixel_mib,
+        )
 
+    # Encoder calls also run on pool threads, where the caller's inference mode does not apply.
     @torch.inference_mode()
-    def _run_vision_encoder_group(
-        self, kind: str, features: Sequence[MultiModalFeatureSpec]
-    ) -> list[EncodedVisionItem]:
+    def _run_vision_encoder(self, kind: str, features: Sequence[MultiModalFeatureSpec]) -> list[EncodedVisionItem]:
         """Encode images (or videos) of one or more requests in one model call; return one output per item.
 
         The items' pixels and grids are joined the way a processor joins several images of one prompt, so the
@@ -1462,19 +1473,12 @@ class MbltWorker(WorkerBase):
             grid_thw = self._normalize_grid_thw(self._extract_multimodal_value(feature, grid_key))
             # The NPU limit holds per item: the model zoo encodes every image or video frame on its own.
             self._validate_dynamic_qwen3_vl_grid(kind, grid_thw)
-            tensor = self._to_torch_tensor(pixel_values, dtype=torch.float32)
-            if (
-                getattr(getattr(self, "_vision_call_pool", None), "worker_count", 1) > 1
-                or getattr(self, "_vision_group_images", 0) > 0
-            ):
-                tensor = tensor.clone()
-                grid_thw = None if grid_thw is None else grid_thw.clone()
-            pixels.append(tensor)
+            pixels.append(self._to_torch_tensor(pixel_values, dtype=torch.float32))
             grids.append(grid_thw)
 
         if len(features) > 1 and any(grid is None for grid in grids):
             # Without grids the joined pixels could not be split back into items.
-            return [item for feature in features for item in self._run_vision_encoder_group(kind, [feature])]
+            return [item for feature in features for item in self._run_vision_encoder(kind, [feature])]
 
         outputs = encode(
             **{
@@ -1495,12 +1499,6 @@ class MbltWorker(WorkerBase):
             embeds = self._normalize_multimodal_embeddings(outputs)
         deepstack = self._extract_deepstack_embeddings(outputs) if self._supports_deepstack_input() else None
         if len(features) == 1:
-            if (
-                getattr(getattr(self, "_vision_call_pool", None), "worker_count", 1) > 1
-                or getattr(self, "_vision_group_images", 0) > 0
-            ):
-                embeds = embeds.clone()
-                deepstack = None if deepstack is None else [layer.clone() for layer in deepstack]
             return [EncodedVisionItem(embeds, None if deepstack is None else tuple(deepstack))]
 
         counts = [self._placeholder_num_embeds(feature.mm_position) for feature in features]
@@ -1520,6 +1518,89 @@ class MbltWorker(WorkerBase):
             EncodedVisionItem(item_embeds.clone(), item_deepstack)
             for item_embeds, item_deepstack in zip(torch.split(embeds, counts, dim=0), per_item_deepstack)
         ]
+
+    def _pack_vision_calls(
+        self, kind: str, features: Sequence[MultiModalFeatureSpec], max_items: int
+    ) -> Iterator[tuple[list[MultiModalFeatureSpec], int, frozenset]]:
+        """Split vision items into encoder calls under the per-call item, pixel and vision-token limits.
+
+        Yields each call's items, their float32 pixel bytes and the set of their grids. One item over the pixel
+        limit still gets a call of its own.
+        """
+        _, pixel_key, grid_key = _VISION_ENCODER_INPUTS[kind]
+        dynamic = self._supports_dynamic_qwen3_vl_inputs()
+        call: list[MultiModalFeatureSpec] = []
+        call_bytes = 0
+        call_tokens = 0
+        call_grids: set[Optional[tuple[int, ...]]] = set()
+        for feature in features:
+            pixels = self._extract_multimodal_value(feature, pixel_key)
+            # The encoder converts pixels to float32 before concatenation.
+            pixel_bytes = 0 if pixels is None else int(torch.as_tensor(pixels).numel()) * 4
+            grid = self._normalize_grid_thw(self._extract_multimodal_value(feature, grid_key))
+            self._validate_dynamic_qwen3_vl_grid(kind, grid)
+            tokens = int(grid.prod(dim=-1).sum().item()) if dynamic and grid is not None else 0
+            if call and (
+                len(call) >= max_items
+                or call_bytes + pixel_bytes > _VISION_BATCH_MAX_PIXEL_BYTES
+                or call_tokens + tokens > QWEN3_VL_MAX_VISION_TOKENS
+            ):
+                yield call, call_bytes, frozenset(call_grids)
+                call = []
+                call_bytes = 0
+                call_tokens = 0
+                call_grids = set()
+            call.append(feature)
+            call_bytes += pixel_bytes
+            call_tokens += tokens
+            call_grids.add(None if grid is None else tuple(int(value) for value in grid.reshape(-1).tolist()))
+        if call:
+            yield call, call_bytes, frozenset(call_grids)
+
+    def _vision_images_per_concurrent_call(self) -> int:
+        """Images per concurrent encoder call: the configured count, else 4 on a ``multi`` vision MXQ and 1 otherwise.
+
+        One image per call lets Single and Global modes overlap calls; a ``multi`` MXQ runs up to its four
+        same-shape images in one infer spread over the cores.
+        """
+        visual = getattr(getattr(self.model, "model", None), "visual", None)
+        native_mode = None if visual is None else str(visual.get_mxq_model().get_core_mode())
+        frontend_mode = getattr(getattr(visual, "npu_backend", None), "core_mode", None)
+        if native_mode == "CoreMode.Multi" and frontend_mode != "multi":
+            # Without the frontend in multi mode, a Multi MXQ would get one image per infer and run it on one core.
+            raise ValueError("Concurrent image encoder calls on a Multi vision MXQ need vision_core_mode='multi'.")
+        return self._vision_images_per_call or (4 if native_mode == "CoreMode.Multi" else 1)
+
+    def _encode_images_concurrently(
+        self,
+        features: Sequence[MultiModalFeatureSpec],
+        record: Callable[[Sequence[MultiModalFeatureSpec], Sequence[EncodedVisionItem]], None],
+    ) -> None:
+        """Encode images in calls that overlap on the encoder call pool; ``record`` runs on this thread only.
+
+        A dynamic vision MXQ takes one image per blocking infer, and a large image fills a call's patch limit on
+        its own, so overlapping calls is the only way to run several images at once. The first call of each grid
+        runs here before calls of that grid overlap. Calls wait while the pixels of calls not yet collected would
+        exceed the pending-pixel budget.
+        """
+        overlapped: list[tuple[list[MultiModalFeatureSpec], int]] = []
+        for call, pixel_bytes, grids in self._pack_vision_calls(
+            "image", features, self._vision_images_per_concurrent_call()
+        ):
+            if grids <= self._vision_warmed_grids:
+                overlapped.append((call, pixel_bytes))
+                continue
+            record(call, self._run_vision_encoder("image", call))
+            self._vision_warmed_grids = self._vision_warmed_grids | grids
+        results = self._vision_call_pool.encode_in_input_order(
+            overlapped,
+            lambda entry: self._run_vision_encoder("image", entry[0]),
+            lambda entry: entry[1],
+            self._vision_pending_pixel_bytes,
+        )
+        with closing(results):
+            for (call, _), items in zip(overlapped, results):
+                record(call, items)
 
     def _encode_vision_items(
         self,
@@ -1555,96 +1636,22 @@ class MbltWorker(WorkerBase):
                 pending.setdefault(kind, []).append(feature)
 
         for kind, features in pending.items():
-            _, pixel_key, grid_key = _VISION_ENCODER_INPUTS[kind]
-            batch: list[MultiModalFeatureSpec] = []
-            batch_bytes = 0
-            batch_tokens = 0
-            dynamic = self._supports_dynamic_qwen3_vl_inputs()
 
-            def record_item(feature: MultiModalFeatureSpec, item: EncodedVisionItem) -> None:
-                # Only this owner thread mutates cache and request/result bookkeeping.
-                encoded[id(feature)] = item
-                key = keys[id(feature)]
-                if key is not None:
-                    for repeat in repeats[key]:
-                        encoded[id(repeat)] = item
-                    self.encoder_output_cache.put(key, item)
+            def record(call: Sequence[MultiModalFeatureSpec], items: Sequence[EncodedVisionItem]) -> None:
+                for feature, item in zip(call, items):
+                    encoded[id(feature)] = item
+                    key = keys[id(feature)]
+                    if key is not None:
+                        for repeat in repeats[key]:
+                            encoded[id(repeat)] = item
+                        self.encoder_output_cache.put(key, item)
 
-            def feature_pixel_bytes(feature: MultiModalFeatureSpec) -> int:
-                pixels = self._extract_multimodal_value(feature, pixel_key)
-                if pixels is None:
-                    raise RuntimeError(f"{kind} multimodal feature is missing {pixel_key}.")
-                return int(torch.as_tensor(pixels).numel()) * 4
-
-            pool = getattr(self, "_vision_call_pool", None)
-            if (
-                kind == "image" and dynamic and pool is not None
-                and pool.worker_count > 1 and getattr(self, "_vision_group_images", 0) == 1
-                and len(features) > 1
-            ):
-                visual = self.model.model.visual
-                native_mode = str(visual.get_mxq_model().get_core_mode())
-                grids = [
-                    self._normalize_grid_thw(self._extract_multimodal_value(feature, grid_key)) for feature in features
-                ]
-                signatures = [
-                    None if grid is None else tuple(int(value) for value in grid.reshape(-1).tolist()) for grid in grids
-                ]
-                for grid in grids:
-                    self._validate_dynamic_qwen3_vl_grid(kind, grid)
-                if (
-                    native_mode in {"CoreMode.Single", "CoreMode.Global4", "CoreMode.Global8"}
-                    and signatures[0] is not None and all(signature == signatures[0] for signature in signatures)
-                    and all(feature_pixel_bytes(feature) <= _VISION_BATCH_MAX_PIXEL_BYTES for feature in features)
-                ):
-                    # Each task remains one separately validated native call. The 4096-patch
-                    # per-call limit is not a limit on the sum of independent in-flight calls.
-                    # Keep original feature references only; clones are made after bounded submit.
-                    call_features = features
-                    warm_signature = (id(visual), signatures[0])
-                    if getattr(self, "_vision_call_warmed_signature", None) != warm_signature:
-                        record_item(features[0], self._run_vision_encoder_group(kind, [features[0]])[0])
-                        self._vision_call_warmed_signature = warm_signature
-                        self._vision_thread_warmed = True
-                        call_features = features[1:]
-                    calls = pool.encode_bounded_in_input_order(
-                        call_features,
-                        lambda feature: self._run_vision_encoder_group(kind, [feature])[0],
-                        feature_pixel_bytes,
-                        self._vision_pending_pixel_budget_bytes,
-                    )
-                    try:
-                        for feature, item in zip(call_features, calls):
-                            record_item(feature, item)
-                    finally:
-                        calls.close()
-                    continue
-
-            def encode_batch() -> None:
-                for feature, item in zip(batch, self._run_vision_encoder(kind, batch)):
-                    record_item(feature, item)
-
-            for feature in features:
-                pixels = self._extract_multimodal_value(feature, pixel_key)
-                # The encoder converts pixels to float32 before concatenation.
-                pixel_bytes = 0 if pixels is None else int(torch.as_tensor(pixels).numel()) * 4
-                grid = self._normalize_grid_thw(self._extract_multimodal_value(feature, grid_key)) if dynamic else None
-                self._validate_dynamic_qwen3_vl_grid(kind, grid)
-                tokens = int(grid.prod(dim=-1).sum().item()) if grid is not None else 0
-                if batch and (
-                    len(batch) >= _VISION_BATCH_MAX_ITEMS
-                    or batch_bytes + pixel_bytes > _VISION_BATCH_MAX_PIXEL_BYTES
-                    or batch_tokens + tokens > QWEN3_VL_MAX_VISION_TOKENS
-                ):
-                    encode_batch()
-                    batch = []
-                    batch_bytes = 0
-                    batch_tokens = 0
-                batch.append(feature)
-                batch_bytes += pixel_bytes
-                batch_tokens += tokens
-            if batch:
-                encode_batch()
+            # Only image calls overlap; video calls have not been checked for concurrent use and stay on this thread.
+            if kind == "image" and self._vision_call_pool is not None:
+                self._encode_images_concurrently(features, record)
+                continue
+            for call, _, _ in self._pack_vision_calls(kind, features, _VISION_BATCH_MAX_ITEMS):
+                record(call, self._run_vision_encoder(kind, call))
         return encoded
 
     def reset_encoder_cache(self) -> None:
@@ -3859,21 +3866,9 @@ class MbltWorker(WorkerBase):
         """
         tracer = self._get_tracer()
         if is_start:
-            path = tracer.start()
-            if path is not None and os.getenv("VLLM_MBLT_ENCODER_PROFILE_DIAGNOSTIC") == "1":
-                try:
-                    install_encoder_probe(self)
-                    self._encoder_diagnostic_path = path + ".encoder.json"
-                except BaseException:
-                    tracer.stop()
-                    raise
+            tracer.start()
         else:
-            try:
-                if hasattr(self, "_encoder_benchmark_probe_state"):
-                    observation = remove_encoder_probe(self)
-                    Path(self._encoder_diagnostic_path).write_text(observation, encoding="utf-8")
-            finally:
-                tracer.stop()
+            tracer.stop()
 
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput | None:
         start = time.perf_counter()
@@ -4410,16 +4405,15 @@ class MbltWorker(WorkerBase):
         raise NotImplementedError
 
     def shutdown(self) -> None:
-        vision_pool = getattr(self, "_vision_call_pool", None)
-        if vision_pool is not None:
-            vision_pool.shutdown()
+        if self._vision_call_pool is not None:
+            self._vision_call_pool.shutdown()
         # qbruntime buffers the trace log and writes it only on stop, so a
         # server torn down mid-trace would otherwise lose the whole window.
         # A trace that cannot be written must not take the rest of the
         # teardown -- the model still has to be disposed -- down with it.
         if self._tracer is not None and self._tracer.is_running:
             try:
-                self.profile(is_start=False)
+                self._tracer.stop()
             except Exception as e:
                 logger.warning("Could not write the in-flight MBLT NPU trace during shutdown: %s", e)
         if self.model:

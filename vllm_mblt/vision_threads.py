@@ -1,89 +1,77 @@
-"""Opt-in encoder call concurrency; cache and request bookkeeping stay on the owner thread."""
+"""Concurrent image encoder calls for vision MXQs whose infer blocks the calling host thread.
+
+A dynamic Qwen3-VL vision MXQ encodes one image per infer, and the SDK infer blocks its thread until the NPU is
+done. Core modes that split the device into independent units (Single, Global4) can only run several images at
+once when several host threads call infer. The worker keeps encoder-cache and request bookkeeping on its own
+thread; only the model calls run here.
+"""
 
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, wait
-from typing import Callable, Iterator, Sequence, TypeVar
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from typing import Callable, Iterator, Optional, Sequence, TypeVar
 
-InputGroup = TypeVar("InputGroup")
-EncodedGroup = TypeVar("EncodedGroup")
+Call = TypeVar("Call")
+Result = TypeVar("Result")
 
 
 class VisionEncoderCallPool:
+    """Run encoder calls on up to ``worker_count`` threads and hand results back in input order."""
+
     def __init__(self, worker_count: int) -> None:
         if worker_count < 1:
-            raise ValueError("VLLM_MBLT_ENCODER_THREADS must be a positive integer")
+            raise ValueError(f"worker_count must be at least 1, got {worker_count}")
         self.worker_count = worker_count
-        self._executor = None
-        self.peak_pending_pixel_bytes = 0
-        self.peak_pending_calls = 0
+        self._executor: Optional[ThreadPoolExecutor] = None
 
     def encode_in_input_order(
         self,
-        groups: Sequence[InputGroup],
-        encode_group: Callable[[InputGroup], EncodedGroup],
-    ) -> list[EncodedGroup]:
-        if self.worker_count == 1 or len(groups) <= 1:
-            return [encode_group(group) for group in groups]
-        if self._executor is None:
-            self._executor = ThreadPoolExecutor(max_workers=self.worker_count, thread_name_prefix="mblt-encoder")
-        futures = []
-        try:
-            for group in groups:
-                futures.append(self._executor.submit(encode_group, group))
-            return [future.result() for future in futures]
-        except BaseException:
-            for future in futures:
-                future.cancel()
-            # Never dispose the model while another encoder call still owns it.
-            wait(futures)
-            raise
-
-    def encode_bounded_in_input_order(
-        self,
-        groups: Sequence[InputGroup],
-        encode_group: Callable[[InputGroup], EncodedGroup],
-        group_pixel_bytes: Callable[[InputGroup], int],
+        calls: Sequence[Call],
+        encode: Callable[[Call], Result],
+        pixel_bytes: Callable[[Call], int],
         max_pending_pixel_bytes: int,
-    ) -> Iterator[EncodedGroup]:
-        """Bound submitted calls and their pixel clones; drain/cancel on the owner thread."""
+    ) -> Iterator[Result]:
+        """Yield ``encode(call)`` for each call in order, overlapping up to ``worker_count`` calls.
+
+        A call is submitted only while the pixel bytes of submitted, not yet yielded calls stay within
+        ``max_pending_pixel_bytes``; a call over the budget on its own runs alone. Closing the iterator early, or a
+        failing call, cancels the calls not started and waits for the running ones before returning or raising,
+        so no call outlives the caller's use of the model.
+        """
         if max_pending_pixel_bytes < 1:
-            raise ValueError("pending pixel byte budget must be positive")
-        if self.worker_count == 1 or len(groups) <= 1:
-            for group in groups:
-                if group_pixel_bytes(group) > max_pending_pixel_bytes:
-                    raise ValueError("one encoder call exceeds the pixel byte budget")
-                yield encode_group(group)
-            return
+            raise ValueError(f"max_pending_pixel_bytes must be positive, got {max_pending_pixel_bytes}")
+        if self.worker_count == 1:
+            return (encode(call) for call in calls)
         if self._executor is None:
             self._executor = ThreadPoolExecutor(max_workers=self.worker_count, thread_name_prefix="mblt-encoder")
-        pending = deque()
+        return self._overlap(self._executor, calls, encode, pixel_bytes, max_pending_pixel_bytes)
+
+    def _overlap(
+        self,
+        executor: ThreadPoolExecutor,
+        calls: Sequence[Call],
+        encode: Callable[[Call], Result],
+        pixel_bytes: Callable[[Call], int],
+        max_pending_pixel_bytes: int,
+    ) -> Iterator[Result]:
+        pending: deque[tuple[Future, int]] = deque()
         pending_bytes = 0
-        next_group = 0
-        current_future = None
+        next_call = 0
         try:
-            while next_group < len(groups) or pending:
-                while next_group < len(groups) and len(pending) < self.worker_count:
-                    group = groups[next_group]
-                    pixel_bytes = group_pixel_bytes(group)
-                    if pixel_bytes < 0 or pixel_bytes > max_pending_pixel_bytes:
-                        raise ValueError("one encoder call exceeds the pixel byte budget")
-                    if pending and pending_bytes + pixel_bytes > max_pending_pixel_bytes:
+            while next_call < len(calls) or pending:
+                while next_call < len(calls) and len(pending) < self.worker_count:
+                    call_bytes = pixel_bytes(calls[next_call])
+                    if pending and pending_bytes + call_bytes > max_pending_pixel_bytes:
                         break
-                    pending.append((self._executor.submit(encode_group, group), pixel_bytes))
-                    pending_bytes += pixel_bytes
-                    self.peak_pending_pixel_bytes = max(self.peak_pending_pixel_bytes, pending_bytes)
-                    self.peak_pending_calls = max(self.peak_pending_calls, len(pending))
-                    next_group += 1
-                current_future, pixel_bytes = pending.popleft()
-                result = current_future.result()
-                current_future = None
-                pending_bytes -= pixel_bytes
+                    pending.append((executor.submit(encode, calls[next_call]), call_bytes))
+                    pending_bytes += call_bytes
+                    next_call += 1
+                future, call_bytes = pending[0]
+                result = future.result()
+                pending.popleft()
+                pending_bytes -= call_bytes
                 yield result
         finally:
-            # Includes encode failures and an owner closing this iterator early.
             futures = [future for future, _ in pending]
-            if current_future is not None:
-                futures.append(current_future)
             for future in futures:
                 future.cancel()
             wait(futures)

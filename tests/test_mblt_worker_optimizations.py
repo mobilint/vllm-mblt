@@ -1,3 +1,4 @@
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -25,6 +26,7 @@ from vllm_mblt.mblt_worker import (
 )
 from vllm_mblt.request_cache import RequestCacheSlots
 from vllm_mblt.runtime_cache import MbltRuntimeCacheManager, RuntimeCacheRequest
+from vllm_mblt.vision_threads import VisionEncoderCallPool
 
 from .kv_slot_fakes import FakeForwardModel, FakeKVSlotModel, attach_request_caches, make_snapshot_cache
 
@@ -3367,6 +3369,60 @@ class TestMbltWorkerOptimizations:
         with pytest.raises(RuntimeError, match=r"has 3 embeddings; the 2 placeholders take \[2, 2\]"):
             worker._encode_vision_items([[self._make_image_feature(1.0)], [self._make_image_feature(2.0)]])
 
+    def _record_encoder_threads(self, worker: MbltWorker) -> list[str]:
+        threads: list[str] = []
+        encode = worker.model.get_image_features
+
+        def record_thread(**kwargs):
+            threads.append(threading.current_thread().name)
+            return encode(**kwargs)
+
+        worker.model.get_image_features = record_thread
+        return threads
+
+    def test_concurrent_image_calls_run_each_grids_first_call_on_the_worker_thread(self) -> None:
+        worker, calls = self._make_qwen3_vl_encoder_worker()
+        worker._vision_call_pool = VisionEncoderCallPool(2)
+        threads = self._record_encoder_threads(worker)
+        try:
+            features = [self._make_image_feature(value, f"image-{value}") for value in (1.0, 2.0, 3.0)]
+            encoded = worker._encode_vision_items([features[:1], features[1:]])
+
+            assert [len(call["pixel_values"]) for call in calls] == [1, 1, 1]
+            assert threads[0] == threading.current_thread().name
+            assert all(name.startswith("mblt-encoder") for name in threads[1:])
+            for feature, value in zip(features, (1.0, 2.0, 3.0)):
+                torch.testing.assert_close(encoded[id(feature)].embeds, torch.full((2, 4), value))
+                assert worker.encoder_output_cache.get(worker._vision_cache_key("image", feature)) is not None
+
+            worker._encode_vision_items([[self._make_image_feature(value) for value in (4.0, 5.0)]])
+            assert len(threads) == 5 and all(name.startswith("mblt-encoder") for name in threads[3:])
+        finally:
+            worker._vision_call_pool.shutdown()
+
+    def test_concurrent_image_calls_take_the_configured_images_per_call(self) -> None:
+        worker, calls = self._make_qwen3_vl_encoder_worker()
+        worker._vision_call_pool = VisionEncoderCallPool(1)
+        worker._vision_images_per_call = 2
+        features = [self._make_image_feature(value) for value in (1.0, 2.0, 3.0)]
+
+        encoded = worker._encode_vision_items([features])
+
+        assert [len(call["pixel_values"]) for call in calls] == [2, 1]
+        for feature, value in zip(features, (1.0, 2.0, 3.0)):
+            torch.testing.assert_close(encoded[id(feature)].embeds, torch.full((2, 4), value))
+
+    def test_image_encoder_calls_stay_on_the_worker_thread_by_default(self) -> None:
+        worker, calls = self._make_qwen3_vl_encoder_worker()
+        worker._configure_vision_encoder_calls()
+        threads = self._record_encoder_threads(worker)
+
+        worker._encode_vision_items([[self._make_image_feature(value) for value in (1.0, 2.0, 3.0)]])
+
+        assert worker._vision_call_pool is None
+        assert [len(call["pixel_values"]) for call in calls] == [3]
+        assert threads == [threading.current_thread().name]
+
     def test_execute_model_encodes_a_steps_new_vision_requests_together(self) -> None:
         worker, calls = self._make_qwen3_vl_encoder_worker()
         worker._supports_deepstack_input = lambda: False
@@ -4160,6 +4216,23 @@ def test_encoder_output_cache_with_no_budget_keeps_nothing() -> None:
     cache = EncoderOutputCache(0)
     cache.put("a", _encoded(1, 1.0))
     assert cache.get("a") is None and len(cache) == 0
+
+
+def test_concurrent_image_encoder_settings_come_from_the_environment_or_loader_config(monkeypatch) -> None:
+    from vllm_mblt.mblt_worker import _resolve_vision_encoder_setting
+
+    def threads(config: object) -> int:
+        return _resolve_vision_encoder_setting(config, "VLLM_MBLT_ENCODER_THREADS", "vision_encoder_threads", 1, 1)
+
+    config = SimpleNamespace(load_config=SimpleNamespace(model_loader_extra_config={"vision_encoder_threads": 4}))
+    monkeypatch.delenv("VLLM_MBLT_ENCODER_THREADS", raising=False)
+    assert threads(SimpleNamespace()) == 1
+    assert threads(config) == 4
+    monkeypatch.setenv("VLLM_MBLT_ENCODER_THREADS", "8")
+    assert threads(config) == 8
+    for invalid in ("0", "many"):
+        monkeypatch.setenv("VLLM_MBLT_ENCODER_THREADS", invalid)
+        assert threads(config) == 1
 
 
 def test_encoder_cache_budget_comes_from_the_environment(monkeypatch) -> None:

@@ -4,13 +4,12 @@
 
 ### Added
 
-- Opt-in concurrent image encoder calls: `VLLM_MBLT_ENCODER_THREADS` (default 1, unchanged synchronous path),
-  `VLLM_MBLT_ENCODER_GROUP_IMAGES` (images per call; 0 keeps the existing grouping) and
-  `VLLM_MBLT_ENCODER_PENDING_PIXEL_MIB` (64 default, 128 or 256; caps pixel copies of in-flight calls). Results keep
-  input order and encoder-cache updates stay on the worker thread. Large same-grid dynamic images that previously
-  fell back to one serial call each are dispatched as independent concurrent calls. Video encoding is unchanged.
-- `VLLM_MBLT_ENCODER_PROFILE_DIAGNOSTIC=1` records encoder call threads, overlap, shapes, hashes and device identity
-  between profiler start and stop. Diagnostic overhead makes these windows unsuitable for throughput measurement.
+- Opt-in concurrent image encoder calls for vision MXQs whose infer blocks the host thread, such as dynamic
+  Qwen3-VL: `vision_encoder_threads` (default 1, the existing synchronous path), `vision_encoder_images_per_call`
+  and `vision_encoder_pending_pixel_mib` in `--model-loader-extra-config`, or the `VLLM_MBLT_ENCODER_THREADS`,
+  `VLLM_MBLT_ENCODER_IMAGES_PER_CALL` and `VLLM_MBLT_ENCODER_PENDING_PIXEL_MIB` environment variables. Large images
+  that fill a call on their own now overlap too. Results keep input order, encoder-cache updates stay on the worker
+  thread, and video encoding is unchanged.
 
 ## 0.10.1
 

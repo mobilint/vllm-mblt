@@ -682,35 +682,35 @@ With `"vision_core_mode": "multi"`, the model zoo can run same-shape images in
 one NPU infer spread over the cores. Performance depends on the artifact and
 workload.
 
-`VLLM_MBLT_ENCODER_THREADS` opts image encoding into concurrent model calls
-(default 1, preserving the synchronous path). Global modes use one image per
-call; explicit `multi` groups up to four images per call. The first uncached
-group warms frontend layout caches serially. Results are restored to input
-order and encoder-cache updates stay on the worker thread. This does not make
-video encoding or the whole worker reentrant, and identical-image deduplication
-still applies. Validate the artifact's mode and output equivalence before using
-more than one thread; a thread count is not a promise of NPU parallelism.
-For controlled experiments, `VLLM_MBLT_ENCODER_GROUP_IMAGES` fixes frontend
-images per call (0 preserves legacy grouping; use 1 for Global modes or 4 for
-Multi). Set the same grouping for every thread-count comparison rather than
-confounding a batch-size change with threading. Video calls retain their
-original path.
-With `VLLM_MBLT_ENCODER_GROUP_IMAGES=1`, same-grid dynamic images that each
-fill the per-call limits (for example 1280x760, 3840 patches) are still sent
-as independent concurrent calls instead of one image at a time. The per-call
-4096-patch / 64 MiB limits are unchanged. `VLLM_MBLT_ENCODER_PENDING_PIXEL_MIB`
-(64 by default; 128 or 256 to opt in) caps the float32 pixel copies of calls
-submitted but not yet collected; further calls wait until earlier ones finish,
-and a single call larger than the cap is rejected. It is not a cap on total
-host, SDK or NPU memory, completed encoder outputs or queued requests; use
-vLLM's `--max-num-queued-reqs`/`--max-num-queued-tokens` for request admission.
-`VLLM_MBLT_ENCODER_PROFILE_DIAGNOSTIC=1` additionally records encoder call
-shapes, hashes, finite-output checks and host-thread intervals only between
-existing profiler start/stop calls. It writes `*.encoder.json` beside the NPU
-trace and restores the native instance hook on stop. Leave profiling stopped
-for throughput windows: diagnostic copying/hashing is not performance data.
-This uses the installed worker's named profiler method, not callable RPC or
-insecure serialization.
+A dynamic Qwen3-VL vision MXQ encodes one image per infer, and the infer blocks
+its host thread, so by default the images of a step are encoded one after
+another. Image encoder calls can overlap on a thread pool instead (opt-in;
+video calls always stay on the worker thread):
+
+| Setting (`--model-loader-extra-config` key / environment variable) | Default | Effect |
+|---|---|---|
+| `vision_encoder_threads` / `VLLM_MBLT_ENCODER_THREADS` | `1` | Most image encoder calls running at once. `1` keeps calls on the worker thread. |
+| `vision_encoder_images_per_call` / `VLLM_MBLT_ENCODER_IMAGES_PER_CALL` | `0` | Images per call. `0` picks 4 for a `multi` vision MXQ and 1 otherwise. |
+| `vision_encoder_pending_pixel_mib` / `VLLM_MBLT_ENCODER_PENDING_PIXEL_MIB` | `64` | Float32 pixel bytes of calls submitted but not yet collected. Further calls wait; a larger single call runs alone. |
+
+The environment variable wins over the loader key. More threads only help when
+the vision core mode leaves independent units to run them on: Single has eight
+cores, Global4 two clusters, while Global8 takes the whole device per call. For
+example:
+
+```bash
+vllm serve <model> \
+  --model-loader-extra-config '{"vision_core_mode": "global4", "vision_target_clusters": [0, 1], "vision_encoder_threads": 8, "vision_encoder_pending_pixel_mib": 256}'
+```
+
+Calls are packed under the same per-call limits as above (4096 vision patches,
+64 MiB of pixels), results keep input order, and the encoder cache is updated
+on the worker thread only. The first call of each image grid runs on the worker
+thread before calls of that grid overlap. A `multi` vision MXQ needs
+`"vision_core_mode": "multi"` for concurrent calls. The pixel budget does not
+bound completed encoder outputs, SDK or NPU memory, or queued requests; use
+`--max-num-queued-reqs` for request admission. Check the artifact's outputs
+against `vision_encoder_threads: 1` before serving with more threads.
 
 Batch-compiled VLM text backends (`max_batch_size > 1`) are supported for
 Mobilint Qwen2-VL and Qwen3-VL model types. With `mblt-model-zoo>=2.7.0`,
