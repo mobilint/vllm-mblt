@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- Opt-in concurrent image encoder calls: `VLLM_MBLT_ENCODER_THREADS` (default 1, unchanged synchronous path),
+  `VLLM_MBLT_ENCODER_GROUP_IMAGES` (images per call; 0 keeps the existing grouping) and
+  `VLLM_MBLT_ENCODER_PENDING_PIXEL_MIB` (64 default, 128 or 256; caps pixel copies of in-flight calls). Results keep
+  input order and encoder-cache updates stay on the worker thread. Large same-grid dynamic images that previously
+  fell back to one serial call each are dispatched as independent concurrent calls. Video encoding is unchanged.
+- `VLLM_MBLT_ENCODER_PROFILE_DIAGNOSTIC=1` records encoder call threads, overlap, shapes, hashes and device identity
+  between profiler start and stop. Diagnostic overhead makes these windows unsuitable for throughput measurement.
+
 ## 0.10.1
 
 ### Fixed

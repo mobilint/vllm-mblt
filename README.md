@@ -682,6 +682,36 @@ With `"vision_core_mode": "multi"`, the model zoo can run same-shape images in
 one NPU infer spread over the cores. Performance depends on the artifact and
 workload.
 
+`VLLM_MBLT_ENCODER_THREADS` opts image encoding into concurrent model calls
+(default 1, preserving the synchronous path). Global modes use one image per
+call; explicit `multi` groups up to four images per call. The first uncached
+group warms frontend layout caches serially. Results are restored to input
+order and encoder-cache updates stay on the worker thread. This does not make
+video encoding or the whole worker reentrant, and identical-image deduplication
+still applies. Validate the artifact's mode and output equivalence before using
+more than one thread; a thread count is not a promise of NPU parallelism.
+For controlled experiments, `VLLM_MBLT_ENCODER_GROUP_IMAGES` fixes frontend
+images per call (0 preserves legacy grouping; use 1 for Global modes or 4 for
+Multi). Set the same grouping for every thread-count comparison rather than
+confounding a batch-size change with threading. Video calls retain their
+original path.
+With `VLLM_MBLT_ENCODER_GROUP_IMAGES=1`, same-grid dynamic images that each
+fill the per-call limits (for example 1280x760, 3840 patches) are still sent
+as independent concurrent calls instead of one image at a time. The per-call
+4096-patch / 64 MiB limits are unchanged. `VLLM_MBLT_ENCODER_PENDING_PIXEL_MIB`
+(64 by default; 128 or 256 to opt in) caps the float32 pixel copies of calls
+submitted but not yet collected; further calls wait until earlier ones finish,
+and a single call larger than the cap is rejected. It is not a cap on total
+host, SDK or NPU memory, completed encoder outputs or queued requests; use
+vLLM's `--max-num-queued-reqs`/`--max-num-queued-tokens` for request admission.
+`VLLM_MBLT_ENCODER_PROFILE_DIAGNOSTIC=1` additionally records encoder call
+shapes, hashes, finite-output checks and host-thread intervals only between
+existing profiler start/stop calls. It writes `*.encoder.json` beside the NPU
+trace and restores the native instance hook on stop. Leave profiling stopped
+for throughput windows: diagnostic copying/hashing is not performance data.
+This uses the installed worker's named profiler method, not callable RPC or
+insecure serialization.
+
 Batch-compiled VLM text backends (`max_batch_size > 1`) are supported for
 Mobilint Qwen2-VL and Qwen3-VL model types. With `mblt-model-zoo>=2.7.0`,
 Qwen3-VL dynamic-vision Batch16 artifacts forward packed text embeddings plus
