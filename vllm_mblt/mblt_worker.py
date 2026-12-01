@@ -345,7 +345,9 @@ def _resolve_vision_encoder_setting(config: object, env_name: str, key: str, def
     except (TypeError, ValueError):
         resolved = None
     if resolved is None or isinstance(value, bool) or resolved < minimum:
-        logger.warning("Ignoring %s=%r: expected an integer >= %d. Using %d.", key, value, minimum, default)
+        logger.warning(
+            "Ignoring %s=%r: expected an integer >= %d. Using %s.", key, value, minimum, default or "the default"
+        )
         return default
     return resolved
 
@@ -574,7 +576,8 @@ class MbltWorker(WorkerBase):
     eagle3_runner: Optional[Eagle3Runner] = None
     # Paces execute_dummy_batch under data parallel; built on the first model step.
     _idle_step_pacer: Optional[IdleStepPacer] = None
-    # Opt-in concurrent image encoder calls; without a pool, images are encoded on the worker thread as before.
+    # Concurrent image encoder calls, set up after the model loads; without a pool, images are encoded on the worker
+    # thread.
     _vision_call_pool: Optional[VisionEncoderCallPool] = None
     _vision_images_per_call = 0
     _vision_pending_pixel_bytes = _VISION_BATCH_MAX_PIXEL_BYTES
@@ -617,7 +620,6 @@ class MbltWorker(WorkerBase):
             block_size=self._kv_block_size(),
         )
         self.encoder_output_cache = EncoderOutputCache(_resolve_encoder_cache_max_host_mib() * 1024 * 1024)
-        self._configure_vision_encoder_calls()
         self.sampler = Sampler(logprobs_mode="raw_logits")
         self.sampler.topk_topp_sampler = HostTopKTopPSampler(logprobs_mode="raw_logits")
         self.empty_logits_processors = LogitsProcessors(None)
@@ -1423,21 +1425,41 @@ class MbltWorker(WorkerBase):
         fingerprint = cls._multimodal_feature_content_fingerprint(feature)
         return (kind, identifier, fingerprint) if fingerprint is not None else None
 
+    def _default_vision_encoder_threads(self) -> int:
+        """Concurrent image encoder calls for the loaded vision MXQ when ``vision_encoder_threads`` is not set.
+
+        Two calls per independent execution unit of the vision core mode (each target core in Single mode, each
+        target cluster in Global4 mode, the whole device in Global8 mode), so the host prepares the next call while
+        a unit runs. Only the dynamic Qwen3-VL vision MXQ has been measured; other models and core modes encode on
+        the worker thread.
+        """
+        if not self._supports_dynamic_qwen3_vl_inputs():
+            return 1
+        visual = getattr(getattr(self.model, "model", None), "visual", None)
+        backend = getattr(visual, "npu_backend", None)
+        core_mode = getattr(backend, "core_mode", None)
+        if core_mode == "single":
+            units = len(backend.target_cores)
+        elif core_mode == "global4":
+            units = len(backend.target_clusters)
+        elif core_mode == "global8":
+            units = 1
+        else:
+            units = 0
+        return 2 * units if units else 1
+
     def _configure_vision_encoder_calls(self) -> None:
-        """Set up concurrent image encoder calls when configured; by default images are encoded on this thread."""
+        """Set up concurrent image encoder calls for the loaded model; with one call, images stay on this thread."""
         threads = _resolve_vision_encoder_setting(
-            self.vllm_config, "VLLM_MBLT_ENCODER_THREADS", "vision_encoder_threads", 1, 1
-        )
+            self.vllm_config, "VLLM_MBLT_ENCODER_THREADS", "vision_encoder_threads", 0, 1
+        ) or self._default_vision_encoder_threads()
         images_per_call = _resolve_vision_encoder_setting(
             self.vllm_config, "VLLM_MBLT_ENCODER_IMAGES_PER_CALL", "vision_encoder_images_per_call", 0, 0
         )
+        # By default only the thread count limits the calls in flight: each call holds at most the per-call pixels.
         pending_pixel_mib = _resolve_vision_encoder_setting(
-            self.vllm_config,
-            "VLLM_MBLT_ENCODER_PENDING_PIXEL_MIB",
-            "vision_encoder_pending_pixel_mib",
-            _VISION_BATCH_MAX_PIXEL_BYTES // (1024 * 1024),
-            1,
-        )
+            self.vllm_config, "VLLM_MBLT_ENCODER_PENDING_PIXEL_MIB", "vision_encoder_pending_pixel_mib", 0, 1
+        ) or threads * (_VISION_BATCH_MAX_PIXEL_BYTES // (1024 * 1024))
         if threads == 1 and images_per_call == 0:
             return
         self._vision_call_pool = VisionEncoderCallPool(threads)
@@ -3599,6 +3621,7 @@ class MbltWorker(WorkerBase):
         self._log_init_stage("load_model:before_eval")
         self.model.eval()
         self._log_init_stage("load_model:after_eval", start)
+        self._configure_vision_encoder_calls()
 
         if is_eagle3_model(self.model):
             # The runner keeps one MobilintEagle3Cache per request; the worker's request caches, prefix snapshots and

@@ -3423,6 +3423,51 @@ class TestMbltWorkerOptimizations:
         assert [len(call["pixel_values"]) for call in calls] == [3]
         assert threads == [threading.current_thread().name]
 
+    def _make_dynamic_vision_worker(self, core_mode: str, cores: int = 0, clusters: int = 0) -> MbltWorker:
+        """A dynamic Qwen3-VL worker whose vision MXQ runs in ``core_mode`` on ``cores`` cores or ``clusters``."""
+        worker, _calls = self._make_qwen3_vl_encoder_worker()
+        worker.model.config.dynamic_vision = True
+        backend = SimpleNamespace(core_mode=core_mode, target_cores=[object()] * cores, target_clusters=[0] * clusters)
+        worker.model.model = SimpleNamespace(visual=SimpleNamespace(npu_backend=backend))
+        return worker
+
+    def test_default_image_encoder_calls_follow_the_vision_core_mode(self) -> None:
+        assert self._make_dynamic_vision_worker("single", cores=8)._default_vision_encoder_threads() == 16
+        assert self._make_dynamic_vision_worker("single", cores=3)._default_vision_encoder_threads() == 6
+        assert self._make_dynamic_vision_worker("global4", clusters=2)._default_vision_encoder_threads() == 4
+        assert self._make_dynamic_vision_worker("global4", clusters=1)._default_vision_encoder_threads() == 2
+        assert self._make_dynamic_vision_worker("global8", clusters=2)._default_vision_encoder_threads() == 2
+        assert self._make_dynamic_vision_worker("multi", clusters=2)._default_vision_encoder_threads() == 1
+        static = self._make_dynamic_vision_worker("single", cores=8)
+        static.model.config.dynamic_vision = False
+        assert static._default_vision_encoder_threads() == 1
+
+    def test_configured_image_encoder_calls_override_the_core_mode_default(self, monkeypatch) -> None:
+        for name in ("THREADS", "IMAGES_PER_CALL", "PENDING_PIXEL_MIB"):
+            monkeypatch.delenv(f"VLLM_MBLT_ENCODER_{name}", raising=False)
+        worker = self._make_dynamic_vision_worker("single", cores=8)
+        worker._configure_vision_encoder_calls()
+        try:
+            assert worker._vision_call_pool.worker_count == 16
+            assert worker._vision_pending_pixel_bytes == 16 * 64 * 1024 * 1024
+        finally:
+            worker._vision_call_pool.shutdown()
+
+        worker = self._make_dynamic_vision_worker("single", cores=8)
+        worker.vllm_config.load_config = SimpleNamespace(
+            model_loader_extra_config={"vision_encoder_threads": 1, "vision_encoder_pending_pixel_mib": 32}
+        )
+        worker._configure_vision_encoder_calls()
+        assert worker._vision_call_pool is None
+
+        monkeypatch.setenv("VLLM_MBLT_ENCODER_THREADS", "3")
+        worker._configure_vision_encoder_calls()
+        try:
+            assert worker._vision_call_pool.worker_count == 3
+            assert worker._vision_pending_pixel_bytes == 32 * 1024 * 1024
+        finally:
+            worker._vision_call_pool.shutdown()
+
     def test_execute_model_encodes_a_steps_new_vision_requests_together(self) -> None:
         worker, calls = self._make_qwen3_vl_encoder_worker()
         worker._supports_deepstack_input = lambda: False
@@ -4222,17 +4267,17 @@ def test_concurrent_image_encoder_settings_come_from_the_environment_or_loader_c
     from vllm_mblt.mblt_worker import _resolve_vision_encoder_setting
 
     def threads(config: object) -> int:
-        return _resolve_vision_encoder_setting(config, "VLLM_MBLT_ENCODER_THREADS", "vision_encoder_threads", 1, 1)
+        return _resolve_vision_encoder_setting(config, "VLLM_MBLT_ENCODER_THREADS", "vision_encoder_threads", 0, 1)
 
     config = SimpleNamespace(load_config=SimpleNamespace(model_loader_extra_config={"vision_encoder_threads": 4}))
     monkeypatch.delenv("VLLM_MBLT_ENCODER_THREADS", raising=False)
-    assert threads(SimpleNamespace()) == 1
+    assert threads(SimpleNamespace()) == 0  # unset: the core-mode default applies
     assert threads(config) == 4
     monkeypatch.setenv("VLLM_MBLT_ENCODER_THREADS", "8")
     assert threads(config) == 8
     for invalid in ("0", "many"):
         monkeypatch.setenv("VLLM_MBLT_ENCODER_THREADS", invalid)
-        assert threads(config) == 1
+        assert threads(config) == 0
 
 
 def test_encoder_cache_budget_comes_from_the_environment(monkeypatch) -> None:
