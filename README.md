@@ -423,6 +423,30 @@ sampling: a 48-row sampling step took 9.5 ms with 2 threads instead of 1.6 ms, s
 when it has a large host to itself. These numbers depend on the host and model; measure on your own target
 before choosing a value.
 
+### Vision Encoder Threads
+
+A dynamic Qwen3-VL vision MXQ encodes one image per infer, and the infer blocks its host thread. The worker therefore
+runs image encoder calls on a thread pool, two calls per independent unit of the vision core mode, so the host
+prepares the next call while a unit runs. Video calls stay on the worker thread.
+
+| `vision_core_mode` | Independent units | Default threads |
+|---|---|---|
+| `single` | each target core (8 on a full card) | 16 |
+| `global4` | each target cluster (2 on a full card) | 4 |
+| `global8` | the whole device | 2 |
+| `multi`, `auto`, other models | — | 1 (worker thread) |
+
+| Setting (`--model-loader-extra-config` key / environment variable) | Default | Effect |
+|---|---|---|
+| `vision_encoder_threads` / `VLLM_MBLT_ENCODER_THREADS` | per core mode | Most image encoder calls running at once. `1` restores the synchronous path. |
+| `vision_encoder_images_per_call` / `VLLM_MBLT_ENCODER_IMAGES_PER_CALL` | `0` | Images per call. `0` picks 4 for a `multi` vision MXQ (which needs `"vision_core_mode": "multi"`) and 1 otherwise. |
+| `vision_encoder_pending_pixel_mib` / `VLLM_MBLT_ENCODER_PENDING_PIXEL_MIB` | threads × 64 | Float32 pixel bytes of calls submitted but not yet collected. Further calls wait; a larger single call runs alone. |
+
+The environment variable wins over the loader key. The pixel budget does not bound completed encoder outputs, SDK or
+NPU memory, or queued requests; use `--max-num-queued-reqs` for request admission. On one ARIES card with 40 requests
+of one 1280x760 image each, the defaults encoded 2% (Global8), 57% (Global4) and 280% (Single) more images per second
+than `vision_encoder_threads: 1`, with identical outputs; Global8 stayed the fastest mode.
+
 ### Host Random Sampling
 
 Host random sampling uses inverse-CDF draws over small top-k/top-p candidate sets. Top-k preserves all tokens
@@ -682,47 +706,6 @@ With `"vision_core_mode": "multi"`, the model zoo can run same-shape images in
 one NPU infer spread over the cores. Performance depends on the artifact and
 workload.
 
-A dynamic Qwen3-VL vision MXQ encodes one image per infer, and the infer blocks
-its host thread, so image encoder calls overlap on a thread pool (video calls
-always stay on the worker thread):
-
-| Setting (`--model-loader-extra-config` key / environment variable) | Default | Effect |
-|---|---|---|
-| `vision_encoder_threads` / `VLLM_MBLT_ENCODER_THREADS` | per core mode | Most image encoder calls running at once. `1` keeps calls on the worker thread. |
-| `vision_encoder_images_per_call` / `VLLM_MBLT_ENCODER_IMAGES_PER_CALL` | `0` | Images per call. `0` picks 4 for a `multi` vision MXQ and 1 otherwise. |
-| `vision_encoder_pending_pixel_mib` / `VLLM_MBLT_ENCODER_PENDING_PIXEL_MIB` | threads × 64 | Float32 pixel bytes of calls submitted but not yet collected. Further calls wait; a larger single call runs alone. |
-
-The environment variable wins over the loader key. Without either, a dynamic
-Qwen3-VL vision MXQ gets two calls per independent unit of its core mode, so
-the host prepares the next call while a unit runs:
-
-| `vision_core_mode` | Independent units | Default threads |
-|---|---|---|
-| `single` | each target core (8 on a full card) | 16 |
-| `global4` | each target cluster (2 on a full card) | 4 |
-| `global8` | the whole device | 2 |
-| `multi`, `auto`, other models | — | 1 (worker thread) |
-
-The default pixel budget never holds back a call before the thread count does.
-On one ARIES card with 40 requests of one 1280x760 image each, these defaults
-encoded 2% (Global8), 57% (Global4) and 280% (Single) more images per second
-than one call at a time, with identical outputs. Global8 stayed the fastest
-mode; Global4 and Single were 8% and 25% slower than it. To keep the previous
-behavior:
-
-```bash
-vllm serve <model> \
-  --model-loader-extra-config '{"vision_core_mode": "global8", "vision_encoder_threads": 1}'
-```
-
-Calls are packed under the same per-call limits as above (4096 vision patches,
-64 MiB of pixels), results keep input order, and the encoder cache is updated
-on the worker thread only. The first call of each image grid runs on the worker
-thread before calls of that grid overlap. A `multi` vision MXQ needs
-`"vision_core_mode": "multi"` for concurrent calls. The pixel budget does not
-bound completed encoder outputs, SDK or NPU memory, or queued requests; use
-`--max-num-queued-reqs` for request admission.
-
 Batch-compiled VLM text backends (`max_batch_size > 1`) are supported for
 Mobilint Qwen2-VL and Qwen3-VL model types. With `mblt-model-zoo>=2.7.0`,
 Qwen3-VL dynamic-vision Batch16 artifacts forward packed text embeddings plus
@@ -786,6 +769,7 @@ vllm_mblt/
 ├── moe_runtime.py              # Mixture-of-Experts cache-model adapter over transformers-mblt
 ├── eagle3_runtime.py           # EAGLE-3 speculative rounds through transformers-mblt, one cache per request
 ├── tracing.py                  # qbruntime NPU event tracing behind vLLM's profiler hook
+├── vision_threads.py           # thread pool that overlaps image encoder calls in input order
 └── models/                     # Mobilint model wrappers for LLM/VLM families
 
 tests/
@@ -795,5 +779,6 @@ tests/
 ├── test_mblt_platform_prefill.py
 ├── test_mblt_tracing.py
 ├── test_mblt_worker_optimizations.py
-└── test_qwen3_moe.py
+├── test_qwen3_moe.py
+└── test_vision_threads.py
 ```
