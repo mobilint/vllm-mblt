@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added
+
+- Concurrent image encoder calls for the dynamic Qwen3-VL vision MXQ, whose infer blocks the host thread. By
+  default the worker runs two calls per independent unit of the vision core mode (16 in Single on a full card, 4 in
+  Global4, 2 in Global8; other models and core modes keep encoding on the worker thread). Set
+  `vision_encoder_threads` (1 restores the synchronous path), `vision_encoder_images_per_call` and
+  `vision_encoder_pending_pixel_mib` (default threads × 64) in `--model-loader-extra-config`, or the
+  `VLLM_MBLT_ENCODER_THREADS`, `VLLM_MBLT_ENCODER_IMAGES_PER_CALL` and `VLLM_MBLT_ENCODER_PENDING_PIXEL_MIB`
+  environment variables. Large images that fill a call on their own now overlap too. Results keep input order,
+  encoder-cache updates stay on the worker thread, and video encoding is unchanged.
+
 ## 0.10.1
 
 ### Fixed
