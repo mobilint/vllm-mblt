@@ -80,6 +80,30 @@ def _get_hf_config(vllm_config: "VllmConfig") -> object:
     return getattr(model_config, "hf_config", None)
 
 
+ENCODER_INPUT_TOKENS_PER_STEP_ENV = "VLLM_MBLT_ENCODER_INPUT_TOKENS_PER_STEP"
+ENCODER_INPUT_TOKENS_PER_STEP_KEY = "encoder_input_tokens_per_step"
+
+
+def resolve_encoder_input_tokens_per_step(vllm_config: "VllmConfig") -> int | None:
+    """Multimodal encoder tokens the scheduler may admit per step, or ``None`` to keep vLLM's default.
+
+    Read from ``VLLM_MBLT_ENCODER_INPUT_TOKENS_PER_STEP``, else from the ``encoder_input_tokens_per_step`` loader
+    key. vLLM raises the budget to the largest single item, so ``1`` admits one image per step.
+    """
+    value: object = os.environ.get(ENCODER_INPUT_TOKENS_PER_STEP_ENV)
+    source = ENCODER_INPUT_TOKENS_PER_STEP_ENV
+    if value in (None, ""):
+        extra_config = _get_model_loader_extra_config(vllm_config) or {}
+        value = extra_config.get(ENCODER_INPUT_TOKENS_PER_STEP_KEY)
+        source = ENCODER_INPUT_TOKENS_PER_STEP_KEY
+    if value in (None, ""):
+        return None
+    resolved = _coerce_positive_int(value)
+    if resolved is None:
+        logger.warning("Ignoring %s=%r: expected a positive integer.", source, value)
+    return resolved
+
+
 def _to_config_dict(config: object) -> dict | None:
     if isinstance(config, dict):
         return config
@@ -691,6 +715,17 @@ class MbltPlatform(Platform):
             scheduler_config.max_num_batched_tokens = min(
                 scheduler_config.max_num_batched_tokens,
                 resolved_chunk_size,
+            )
+        encoder_tokens_per_step = resolve_encoder_input_tokens_per_step(vllm_config)
+        if encoder_tokens_per_step is not None and hasattr(scheduler_config, "max_num_encoder_input_tokens"):
+            # vLLM's scheduler admits a new multimodal request only while its encoder inputs fit this budget, and
+            # the Mobilint worker encodes a step's images one infer at a time before the step's prefill. With the
+            # default (max_num_batched_tokens) a burst of image requests is encoded together and every request
+            # waits for the whole burst; a small budget admits them one by one so the first answers stream while
+            # the rest are still being encoded. vLLM raises the budget to the largest single item.
+            scheduler_config.max_num_encoder_input_tokens = encoder_tokens_per_step
+            logger.info(
+                "Admitting at most %d multimodal encoder input tokens per scheduler step.", encoder_tokens_per_step
             )
         if print_debug:
             logger.info(

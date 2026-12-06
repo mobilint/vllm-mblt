@@ -447,6 +447,31 @@ NPU memory, or queued requests; use `--max-num-queued-reqs` for request admissio
 of one 1280x760 image each, the defaults encoded 2% (Global8), 57% (Global4) and 280% (Single) more images per second
 than `vision_encoder_threads: 1`, with identical outputs; Global8 stayed the fastest mode.
 
+### Encoder Admission Per Step
+
+vLLM schedules a new multimodal request only while its encoder inputs fit the step's encoder budget, which
+defaults to `max_num_batched_tokens`, and the worker encodes a step's images one infer at a time before that
+step's prefill (a dynamic Qwen3-VL vision MXQ takes one image per infer). When a burst of image requests arrives
+at once, the whole burst is encoded before any of them produces a token, so every request's time to first token
+is the sum of all the encodes. Limiting the budget admits the burst one image at a time: the first request starts
+prefilling after one encode, and later requests get their first token as their image is encoded, while the total
+time stays the same.
+
+| Setting (`--model-loader-extra-config` key / environment variable) | Default | Effect |
+|---|---|---|
+| `encoder_input_tokens_per_step` / `VLLM_MBLT_ENCODER_INPUT_TOKENS_PER_STEP` | vLLM default (`max_num_batched_tokens`) | Most multimodal encoder input tokens admitted per scheduler step. vLLM raises it to the largest single item, so `1` admits one image per step. |
+
+The environment variable wins over the loader key. Measured on one ARIES card with Qwen3-VL-4B-Instruct-Batch16,
+16 image-plus-question requests sent at once (vLLM 0.32, vllm-mblt 0.10.1, mobilint-qb-runtime 1.6.0):
+
+| Image size | Prompt tokens | Default: first / last TTFT | `encoder_input_tokens_per_step: 1`: first / last TTFT |
+|---|---|---|---|
+| 1280x720 | 992 | 27.7 s / 27.7 s | 2.8 s / 27.7 s |
+| 640x360 | 332 | 5.2 s / 5.2 s | 0.6 s / 5.2 s |
+
+Throughput and the last request's latency are unchanged: the encoder runs the same infers in the same order. Use it
+when clients stream answers and benefit from the first ones arriving early, such as a multi-camera dashboard.
+
 ### Host Random Sampling
 
 Host random sampling uses inverse-CDF draws over small top-k/top-p candidate sets. Top-k preserves all tokens
