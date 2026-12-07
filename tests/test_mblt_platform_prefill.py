@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 from vllm_mblt.mblt_platform import (
     MbltPlatform,
+    resolve_encoder_input_tokens_per_step,
     resolve_effective_npu_prefill_chunk_size,
     resolve_model_max_batch_size,
     resolve_npu_prefill_chunk_size,
@@ -518,3 +519,49 @@ class TestMbltPlatformProcessorCache:
             MbltPlatform.check_and_update_config(config)
 
             assert config.model_config.max_model_len == expected, model_type
+
+
+class TestEncoderInputTokensPerStep:
+    def _config(self, loader_extra_config):
+        config = _make_vllm_config(
+            {"auto": 256},
+            loader_extra_config=loader_extra_config,
+            hf_model_type="mobilint-qwen3_vl",
+            max_batch_size=16,
+        )
+        config.scheduler_config.max_num_encoder_input_tokens = 2048
+        return config
+
+    def test_default_keeps_vllm_budget(self, monkeypatch) -> None:
+        monkeypatch.delenv("VLLM_MBLT_ENCODER_INPUT_TOKENS_PER_STEP", raising=False)
+        config = self._config({})
+
+        assert resolve_encoder_input_tokens_per_step(config) is None
+        MbltPlatform.check_and_update_config(config)
+        assert config.scheduler_config.max_num_encoder_input_tokens == 2048
+
+    def test_loader_key_limits_encoder_budget(self, monkeypatch) -> None:
+        monkeypatch.delenv("VLLM_MBLT_ENCODER_INPUT_TOKENS_PER_STEP", raising=False)
+        config = self._config({"encoder_input_tokens_per_step": 1})
+
+        MbltPlatform.check_and_update_config(config)
+
+        assert config.scheduler_config.max_num_encoder_input_tokens == 1
+
+    def test_env_wins_over_loader_key(self, monkeypatch) -> None:
+        monkeypatch.setenv("VLLM_MBLT_ENCODER_INPUT_TOKENS_PER_STEP", "512")
+        config = self._config({"encoder_input_tokens_per_step": 1})
+
+        MbltPlatform.check_and_update_config(config)
+
+        assert config.scheduler_config.max_num_encoder_input_tokens == 512
+
+    def test_invalid_value_is_ignored(self, monkeypatch, caplog) -> None:
+        monkeypatch.setenv("VLLM_MBLT_ENCODER_INPUT_TOKENS_PER_STEP", "zero")
+        config = self._config({"encoder_input_tokens_per_step": "-4"})
+
+        with caplog.at_level(logging.WARNING):
+            assert resolve_encoder_input_tokens_per_step(config) is None
+        assert "VLLM_MBLT_ENCODER_INPUT_TOKENS_PER_STEP" in caplog.text
+        MbltPlatform.check_and_update_config(config)
+        assert config.scheduler_config.max_num_encoder_input_tokens == 2048

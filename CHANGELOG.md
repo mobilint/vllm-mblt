@@ -4,6 +4,14 @@
 
 ### Added
 
+- `encoder_input_tokens_per_step` in `--model-loader-extra-config`, or the `VLLM_MBLT_ENCODER_INPUT_TOKENS_PER_STEP`
+  environment variable, sets the scheduler's multimodal encoder budget per step (vLLM's
+  `max_num_encoder_input_tokens`, which has no CLI flag and defaults to `max_num_batched_tokens`). vLLM raises
+  it to the largest single item, so `1` admits one image per step: the worker encodes a step's images one infer
+  at a time before its prefill, so a burst of image requests otherwise waits for every encode before any first
+  token. With 16 concurrent Qwen3-VL-4B-Instruct-Batch16 requests on one ARIES card the first TTFT drops from
+  27.7 s to 2.8 s at 1280x720 and from 5.2 s to 0.6 s at 640x360; the last request, throughput and outputs are
+  unchanged. Absent key keeps vLLM's default.
 - Concurrent image encoder calls for the dynamic Qwen3-VL vision MXQ, whose infer blocks the host thread. By
   default the worker runs two calls per independent unit of the vision core mode (16 in Single on a full card, 4 in
   Global4, 2 in Global8; other models and core modes keep encoding on the worker thread). Set
