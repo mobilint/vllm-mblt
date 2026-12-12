@@ -35,6 +35,8 @@ _MIXTURE_OF_EXPERTS_MAX_MODEL_LEN = 4096
 _QWEN3_ASR_MAX_MODEL_LEN = 2048
 # EAGLE-3 releases run speculative rounds through transformers-mblt, one sequence per base MXQ slot.
 _EAGLE3_HF_MODEL_TYPES = frozenset({"mobilint-llama-eagle3", "mobilint-qwen2-eagle3", "mobilint-qwen3-eagle3"})
+# DFlash releases pair a target and a block-draft MXQ that hold a single sequence on the NPU.
+_DFLASH_HF_MODEL_TYPES = frozenset({"mobilint-qwen3_5-dflash"})
 _TRUE_ENV_VALUES = {"1", "true", "TRUE", "True"}
 # A batch LLM compiled at a global scheme mixes core modes inside one mxq (the
 # collective segments target the cluster GlobalCore, the iterative ones Core0),
@@ -150,11 +152,24 @@ def _is_eagle3_hf_config(hf_config: object) -> bool:
     return _get_config_field_value(hf_config, "model_type") in _EAGLE3_HF_MODEL_TYPES
 
 
-def _unsupported_eagle3_sampling(params: object) -> list[str]:
-    """The sampling options an EAGLE-3 request sets that its speculative rounds cannot honor.
+def _is_dflash_hf_config(hf_config: object) -> bool:
+    return _get_config_field_value(hf_config, "model_type") in _DFLASH_HF_MODEL_TYPES
 
-    A round samples with temperature, top-k and top-p only, from the global torch generator, and returns no
-    logprobs.
+
+def _round_model_label(hf_config: object) -> str | None:
+    """``"EAGLE-3"`` or ``"DFlash"`` for a release served through speculative rounds, else ``None``."""
+    if _is_eagle3_hf_config(hf_config):
+        return "EAGLE-3"
+    if _is_dflash_hf_config(hf_config):
+        return "DFlash"
+    return None
+
+
+def _unsupported_round_sampling(params: object, *, seeded: bool = False) -> list[str]:
+    """The sampling options a request sets that speculative rounds cannot honor.
+
+    A round samples with temperature, top-k and top-p only and returns no logprobs. EAGLE-3 draws from the global
+    torch generator; DFlash takes a per-request generator, so it honors ``seed`` (``seeded``).
     """
     checks = (
         ("logprobs", getattr(params, "logprobs", None) is not None),
@@ -164,7 +179,7 @@ def _unsupported_eagle3_sampling(params: object) -> list[str]:
         ("repetition_penalty", getattr(params, "repetition_penalty", 1.0) != 1.0),
         ("min_p", getattr(params, "min_p", 0.0) > 0.0),
         ("min_tokens", getattr(params, "min_tokens", 0) > 0),
-        ("seed", getattr(params, "seed", None) is not None),
+        ("seed", not seeded and getattr(params, "seed", None) is not None),
         ("logit_bias", bool(getattr(params, "logit_bias", None))),
         ("allowed_token_ids", getattr(params, "allowed_token_ids", None) is not None),
         ("bad_words", bool(getattr(params, "bad_words", None))),
@@ -374,10 +389,11 @@ def resolve_model_max_batch_size(
         if resolved_text_max_batch_size is not None:
             return resolved_text_max_batch_size
 
-    # An EAGLE-3 release sizes its base, draft and FC MXQs separately; the base MXQ holds the sequences.
+    # An EAGLE-3 or DFlash release sizes its base (target), draft and FC MXQs separately; the base MXQ holds the
+    # sequences.
     raw_max_batch_size = _get_model_config_value(
         vllm_config,
-        *(("base_max_batch_size",) if _is_eagle3_hf_config(_get_hf_config(vllm_config)) else ()),
+        *(("base_max_batch_size",) if _round_model_label(_get_hf_config(vllm_config)) else ()),
         "max_batch_size",
         "npu_max_batch_size",
     )
@@ -445,8 +461,9 @@ class MbltPlatform(Platform):
     simple_compile_backend = "eager"
     # The data parallel engines all-reduce their unfinished-request state over a CPU process group.
     dist_backend = "gloo"
-    # Whether the engine configured last in this process serves EAGLE-3; validate_request's fallback.
-    _serving_eagle3 = False
+    # "EAGLE-3" or "DFlash" when the engine configured last in this process serves speculative rounds;
+    # validate_request's fallback.
+    _serving_rounds: str | None = None
 
     @classmethod
     def is_pin_memory_available(cls) -> bool:
@@ -464,8 +481,8 @@ class MbltPlatform(Platform):
         return False
 
     @classmethod
-    def _validating_for_eagle3(cls) -> bool:
-        """Whether the engine validating this request serves EAGLE-3.
+    def _validating_rounds(cls) -> str | None:
+        """``"EAGLE-3"`` or ``"DFlash"`` when the engine validating this request serves speculative rounds.
 
         vLLM passes ``validate_request`` no engine, so a process with several engines (several ``LLM`` objects) cannot
         tell them apart from its arguments. Its caller, vLLM 0.32's ``InputProcessor`` method, holds the engine's
@@ -475,12 +492,13 @@ class MbltPlatform(Platform):
         model_config = getattr(caller, "model_config", None)
         hf_config = getattr(model_config, "hf_config", None)
         if hf_config is None:
-            return cls._serving_eagle3
-        return _is_eagle3_hf_config(hf_config)
+            return cls._serving_rounds
+        return _round_model_label(hf_config)
 
     @classmethod
     def validate_request(cls, processed_inputs: object, params: object) -> None:
-        """Refuse requests an EAGLE-3 model cannot serve, with the options to drop (an HTTP 400 for the client).
+        """Refuse requests an EAGLE-3 or DFlash model cannot serve, with the options to drop (an HTTP 400 for the
+        client).
 
         vLLM 0.32 maps only its VLLMClientError family to 4xx; a plain ValueError here reaches the client as a 500.
         """
@@ -515,12 +533,13 @@ class MbltPlatform(Platform):
                     parameter="messages",
                 )
 
-        if not cls._validating_for_eagle3():
+        label = cls._validating_rounds()
+        if label is None:
             return
-        unsupported = _unsupported_eagle3_sampling(params)
+        unsupported = _unsupported_round_sampling(params, seeded=label == "DFlash")
         if unsupported:
             raise VLLMValidationError(
-                "EAGLE-3 models sample with temperature, top_k and top_p only; unsupported here: "
+                f"{label} models sample with temperature, top_k and top_p only; unsupported here: "
                 + ", ".join(unsupported)
                 + ".",
                 parameter=unsupported[0],
@@ -528,7 +547,7 @@ class MbltPlatform(Platform):
         inputs = processed_inputs if isinstance(processed_inputs, dict) else {}
         if inputs.get("type") in ("embeds", "multimodal"):
             raise VLLMValidationError(
-                "EAGLE-3 models take token prompts only, without prompt embeddings or multimodal data."
+                f"{label} models take token prompts only, without prompt embeddings or multimodal data."
             )
 
     @classmethod
@@ -577,7 +596,7 @@ class MbltPlatform(Platform):
         ):
             logger.info("Running each engine's single worker in-process (distributed_executor_backend=uni).")
             parallel_config.distributed_executor_backend = "uni"
-        cls._serving_eagle3 = _is_eagle3_hf_config(_get_hf_config(vllm_config))
+        cls._serving_rounds = _round_model_label(_get_hf_config(vllm_config))
         cls._prepare_data_parallel(vllm_config)
 
         # vLLM 0.32 turns async scheduling on by default. The engine then takes each step's result from a separate
@@ -594,9 +613,9 @@ class MbltPlatform(Platform):
             cache_config.block_size = 128  # type: ignore
         if cache_config.enable_prefix_caching is None:
             cache_config.enable_prefix_caching = True
-        if cls._serving_eagle3 and cache_config.enable_prefix_caching:
-            # Each EAGLE-3 request feeds its whole prompt to its own cache; a prefix hit would only skip vLLM steps.
-            logger.info("Disabling prefix caching for EAGLE-3: every request feeds its whole prompt.")
+        if cls._serving_rounds and cache_config.enable_prefix_caching:
+            # Each EAGLE-3 or DFlash request feeds its whole prompt; a prefix hit would only skip vLLM steps.
+            logger.info("Disabling prefix caching for %s: every request feeds its whole prompt.", cls._serving_rounds)
             cache_config.enable_prefix_caching = False
 
         # vLLM 0.11.2's front end records a multimodal item as sent to the engine before the
@@ -625,6 +644,23 @@ class MbltPlatform(Platform):
                 )
                 model_config.max_model_len = _QWEN3_ASR_MAX_MODEL_LEN
 
+        hf_config = _get_hf_config(vllm_config)
+        if _is_dflash_hf_config(hf_config):
+            # A round verifies a whole block after the cached tokens; transformers-mblt's own limit is
+            # prompt + max_new_tokens + block <= npu_max_cache.
+            max_cache = _coerce_positive_int(_get_config_field_value(hf_config, "npu_max_cache"))
+            block_size = _coerce_positive_int(_get_config_field_value(hf_config, "dflash_block_size"))
+            model_config = vllm_config.model_config
+            if max_cache is not None and block_size is not None and model_config.max_model_len > max_cache - block_size:
+                logger.warning(
+                    "Clamping max_model_len from %d to %d for DFlash (npu_max_cache %d minus a %d-token round).",
+                    model_config.max_model_len,
+                    max_cache - block_size,
+                    max_cache,
+                    block_size,
+                )
+                model_config.max_model_len = max_cache - block_size
+
         if _is_mixture_of_experts_hf_config(_get_hf_config(vllm_config)):
             model_config = vllm_config.model_config
             if model_config.max_model_len > _MIXTURE_OF_EXPERTS_MAX_MODEL_LEN:
@@ -651,11 +687,14 @@ class MbltPlatform(Platform):
                 getattr(scheduler_config, "long_prefill_token_threshold", None),
             )
         resolved_max_batch_size = resolve_model_max_batch_size(vllm_config)
-        if cls._serving_eagle3 and resolved_max_batch_size is not None and resolved_max_batch_size > 1:
+        if cls._serving_rounds and resolved_max_batch_size is not None and resolved_max_batch_size > 1:
             raise ValueError(
-                f"EAGLE-3 models serve one sequence per base MXQ, but max_batch_size={resolved_max_batch_size} "
-                "was configured."
+                f"{cls._serving_rounds} models serve one sequence per base MXQ, but "
+                f"max_batch_size={resolved_max_batch_size} was configured."
             )
+        if cls._serving_rounds == "DFlash" and resolved_max_batch_size is None:
+            # The target and draft MXQs hold one sequence whatever the config declares.
+            resolved_max_batch_size = 1
         if (
             _is_mixture_of_experts_hf_config(_get_hf_config(vllm_config))
             and resolved_max_batch_size is not None

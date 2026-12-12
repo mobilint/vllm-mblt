@@ -47,3 +47,7 @@ def register_model():
         "MobilintQwen3Eagle3ForCausalLM",
     ):
         ModelRegistry.register_model(architecture, f"vllm_mblt.models.modeling_eagle3:{architecture}")
+
+    ModelRegistry.register_model(
+        "MobilintQwen3_5DFlashForCausalLM", "vllm_mblt.models.modeling_dflash:MobilintQwen3_5DFlashForCausalLM"
+    )

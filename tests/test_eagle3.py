@@ -261,7 +261,7 @@ def test_execute_model_hands_eagle3_steps_to_the_runner() -> None:
     worker.model = object()
     worker.input_embeddings = object()
     sentinel = object()
-    worker.eagle3_runner = SimpleNamespace(execute=lambda scheduler_output: (sentinel, scheduler_output))
+    worker.round_runner = SimpleNamespace(execute=lambda scheduler_output: (sentinel, scheduler_output))
 
     assert worker.execute_model("step") == (sentinel, "step")
 
@@ -273,7 +273,7 @@ def test_load_model_serves_an_eagle3_release_through_the_runner(monkeypatch) -> 
     worker.local_rank = 0
     worker.model = None
     worker.cache_model = None
-    worker.eagle3_runner = None
+    worker.round_runner = None
     worker.load_config = SimpleNamespace(model_loader_extra_config={})
     worker.model_config = SimpleNamespace(
         model="mobilint/EAGLE3-JPharmatron-7B",
@@ -292,8 +292,8 @@ def test_load_model_serves_an_eagle3_release_through_the_runner(monkeypatch) -> 
     worker.load_model()
 
     assert is_eagle3_model(model)
-    assert worker.eagle3_runner.model is model
-    assert worker.eagle3_runner.max_model_len == 2048
+    assert worker.round_runner.model is model
+    assert worker.round_runner.max_model_len == 2048
     assert worker.input_embeddings == "embeddings"
     worker.check_health()
 

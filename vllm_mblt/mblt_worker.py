@@ -40,6 +40,7 @@ from vllm_mblt.data_parallel import (
     resolve_rank_card,
     runtime_device_number,
 )
+from vllm_mblt.dflash_runtime import DFlashRunner, is_dflash_model
 from vllm_mblt.eagle3_runtime import Eagle3Runner, is_eagle3_model
 from vllm_mblt.encoder_cache import EncodedVisionItem, EncoderOutputCache
 from vllm_mblt.host_threads import apply_engine_host_thread_defaults
@@ -47,6 +48,7 @@ from vllm_mblt.mblt_platform import resolve_model_max_batch_size, resolve_static
 from vllm_mblt.models.modeling_vl_utils import QWEN3_VL_MAX_VISION_TOKENS
 from vllm_mblt.moe_runtime import MbltMoECacheModel, is_mixture_of_experts_model
 from vllm_mblt.request_cache import RequestCacheSlots, join_request_caches
+from vllm_mblt.round_runtime import RoundRunner
 from vllm_mblt.runtime_cache import (
     KVBlockIds,
     MbltRuntimeCacheManager,
@@ -572,8 +574,8 @@ class PrefixCacheCostModel:
 
 class MbltWorker(WorkerBase):
     MAX_FINISHED_CACHE_SNAPSHOTS = 16
-    # Set for an EAGLE-3 model, which runs whole speculative rounds through transformers-mblt.
-    eagle3_runner: Optional[Eagle3Runner] = None
+    # Set for an EAGLE-3 or DFlash model, which runs whole speculative rounds through transformers-mblt.
+    round_runner: Optional[RoundRunner] = None
     # Paces execute_dummy_batch under data parallel; built on the first model step.
     _idle_step_pacer: Optional[IdleStepPacer] = None
     # Concurrent image encoder calls, set up after the model loads; without a pool, images are encoded on the worker
@@ -3627,8 +3629,15 @@ class MbltWorker(WorkerBase):
             # The runner keeps one MobilintEagle3Cache per request; the worker's request caches, prefix snapshots and
             # sampler stay unused.
             self.input_embeddings = self.model.get_input_embeddings()
-            self.eagle3_runner = Eagle3Runner(self.model, max_model_len=self.max_seq_len)
+            self.round_runner = Eagle3Runner(self.model, max_model_len=self.max_seq_len)
             self._log_init_stage("load_model:done", eagle3=True)
+            return
+        if is_dflash_model(self.model):
+            # The target and draft MXQs hold the one sequence the platform schedules; the worker's request caches,
+            # prefix snapshots and sampler stay unused.
+            self.input_embeddings = self.model.get_input_embeddings()
+            self.round_runner = DFlashRunner(self.model, max_model_len=self.max_seq_len)
+            self._log_init_stage("load_model:done", dflash=True)
             return
 
         model_max_batch_size = resolve_model_max_batch_size(self.vllm_config)
@@ -3846,7 +3855,7 @@ class MbltWorker(WorkerBase):
             model_initialized=self.model is not None,
             cache_model_initialized=self.cache_model is not None,
         )
-        if self.model is None or (self.cache_model is None and self.eagle3_runner is None):
+        if self.model is None or (self.cache_model is None and self.round_runner is None):
             raise RuntimeError("MBLT Accelerator/Model is not initialized.")
 
     def get_model(self) -> nn.Module:
@@ -3909,8 +3918,8 @@ class MbltWorker(WorkerBase):
             raise RuntimeError("Model is not initialized.")
         if self.input_embeddings is None:
             raise RuntimeError("Input embeddings are not initialized.")
-        if self.eagle3_runner is not None:
-            return self.eagle3_runner.execute(scheduler_output)
+        if self.round_runner is not None:
+            return self.round_runner.execute(scheduler_output)
 
         print_debug = self.print_debug
 
