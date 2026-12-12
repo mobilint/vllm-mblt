@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from transformers_mblt.utils.dflash.decoding import DFlashSampler, QuantizedLogits, dflash_generate
 from transformers_mblt.utils.eagle3.decoding import prepare_logits_processor
 from vllm import ModelRegistry, SamplingParams
 from vllm.exceptions import VLLMValidationError
@@ -16,6 +15,15 @@ from vllm_mblt import register_model
 from vllm_mblt.dflash_runtime import DFlashRunner, is_dflash_model
 from vllm_mblt.mblt_platform import MbltPlatform, resolve_model_max_batch_size
 from vllm_mblt.mblt_worker import MbltWorker
+
+try:
+    from transformers_mblt.utils.dflash.decoding import DFlashSampler, QuantizedLogits, dflash_generate
+except ImportError:  # a transformers-mblt release from before DFlash (0.8.0 and older)
+    DFlashSampler = QuantizedLogits = dflash_generate = None
+
+# The runner tests compare against transformers-mblt's own DFlash loop; the platform and registration tests do not
+# need it.
+needs_dflash = pytest.mark.skipif(dflash_generate is None, reason="transformers-mblt without DFlash")
 
 VOCAB, BLOCK, MAX_CACHE = 50, 4, 100
 
@@ -124,6 +132,7 @@ def _reference(model, prompt, max_tokens, stop=(), sampler=None):
     ).tokens
 
 
+@needs_dflash
 @pytest.mark.parametrize("wrong_at", [set(), {0}, {1}, {2}])
 def test_greedy_serving_returns_what_dflash_generate_returns(wrong_at) -> None:
     prompt = [1, 2, 3]
@@ -138,6 +147,7 @@ def test_greedy_serving_returns_what_dflash_generate_returns(wrong_at) -> None:
     assert model.dflash_target_model.resets == 1
 
 
+@needs_dflash
 @pytest.mark.parametrize("seed", [0, 1, 7])
 def test_seeded_sampling_follows_dflash_generate_draw_for_draw(seed) -> None:
     prompt, params = [5, 9], {"temperature": 0.8, "top_k": 20, "top_p": 0.9, "seed": seed}
@@ -152,6 +162,7 @@ def test_seeded_sampling_follows_dflash_generate_draw_for_draw(seed) -> None:
     assert served != _reference(_model({1}), prompt, 24)
 
 
+@needs_dflash
 def test_a_round_stops_at_a_stop_token_and_replays_the_target_to_it() -> None:
     full = _reference(_model(), [1], 30)
     stop = full[5]
@@ -166,6 +177,7 @@ def test_a_round_stops_at_a_stop_token_and_replays_the_target_to_it() -> None:
     assert model.dflash_target_model.replays
 
 
+@needs_dflash
 def test_max_tokens_caps_the_round_and_ends_the_request() -> None:
     model = _model()
     runner = DFlashRunner(model, max_model_len=64)
@@ -181,6 +193,7 @@ def test_max_tokens_caps_the_round_and_ends_the_request() -> None:
         runner.execute(_step({"a": 2}, cached=[("a", 3)]))
 
 
+@needs_dflash
 def test_the_model_length_caps_the_rounds() -> None:
     runner = DFlashRunner(_model(), max_model_len=9)
 
@@ -190,6 +203,7 @@ def test_the_model_length_caps_the_rounds() -> None:
     assert served == _reference(_model(), [1, 2, 3], 6)
 
 
+@needs_dflash
 def test_a_chunked_prompt_is_fed_once_vllm_has_scheduled_all_of_it() -> None:
     model = _model()
     runner = DFlashRunner(model, max_model_len=64)
@@ -204,6 +218,7 @@ def test_a_chunked_prompt_is_fed_once_vllm_has_scheduled_all_of_it() -> None:
     assert model.dflash_target_model.cache_tokens[:10] == prompt
 
 
+@needs_dflash
 def test_chunked_prompts_and_split_rounds_still_match_dflash_generate() -> None:
     prompt = list(range(1, 12))
     runner = DFlashRunner(_model({2}), max_model_len=64)
@@ -213,6 +228,7 @@ def test_chunked_prompts_and_split_rounds_still_match_dflash_generate() -> None:
     assert served == _reference(_model({2}), prompt, 20)
 
 
+@needs_dflash
 def test_the_draft_sees_only_the_tokens_the_target_kept_since_its_last_call() -> None:
     model = _model({1})
     runner = DFlashRunner(model, max_model_len=64)
@@ -226,6 +242,7 @@ def test_the_draft_sees_only_the_tokens_the_target_kept_since_its_last_call() ->
     assert calls[1] == ([float(served[0]), float(served[1])], served[2], 5)
 
 
+@needs_dflash
 def test_a_request_resumed_after_another_feeds_its_tokens_again() -> None:
     model = _model({1})
     runner = DFlashRunner(model, max_model_len=64)
@@ -244,6 +261,7 @@ def test_a_request_resumed_after_another_feeds_its_tokens_again() -> None:
     assert model.dflash_target_model.cache_tokens == a_tokens[:-1]
 
 
+@needs_dflash
 def test_a_preempted_request_starts_over_from_the_tokens_vllm_kept() -> None:
     model = _model()
     runner = DFlashRunner(model, max_model_len=64)
@@ -258,6 +276,7 @@ def test_a_preempted_request_starts_over_from_the_tokens_vllm_kept() -> None:
     assert model.dflash_target_model.resets == 2
 
 
+@needs_dflash
 def test_prompt_embeddings_and_multimodal_inputs_are_refused() -> None:
     runner = DFlashRunner(_model(), max_model_len=64)
 
@@ -267,12 +286,14 @@ def test_prompt_embeddings_and_multimodal_inputs_are_refused() -> None:
         runner.execute(_step({"a": 1}, new=[_new_req("a", [1], mm_features=[object()])]))
 
 
+@needs_dflash
 def test_runner_needs_room_for_a_round_past_the_model_length() -> None:
     DFlashRunner(_model(), max_model_len=MAX_CACHE - BLOCK)
     with pytest.raises(RuntimeError, match=f"--max-model-len {MAX_CACHE - BLOCK}"):
         DFlashRunner(_model(), max_model_len=MAX_CACHE - BLOCK + 1)
 
 
+@needs_dflash
 def test_load_model_serves_a_dflash_release_through_the_runner(monkeypatch) -> None:
     worker = MbltWorker.__new__(MbltWorker)
     worker.max_seq_len = 64
@@ -364,6 +385,7 @@ def test_register_model_registers_the_dflash_architecture_by_import_path() -> No
     assert registered.class_name == "MobilintQwen3_5DFlashForCausalLM"
 
 
+@needs_dflash
 def test_sampled_tokens_are_plain_int_lists() -> None:
     runner = DFlashRunner(_model(), max_model_len=64)
     runner.execute(_step({"a": 1}, new=[_new_req("a", [5])]))
@@ -372,3 +394,10 @@ def test_sampled_tokens_are_plain_int_lists() -> None:
 
     (tokens,) = out.sampled_token_ids
     assert isinstance(tokens, list) and tokens and all(type(token) is int for token in tokens)
+
+
+def test_runner_names_the_missing_transformers_mblt_support(monkeypatch) -> None:
+    monkeypatch.setattr("vllm_mblt.dflash_runtime.dflash_prefill", None)
+
+    with pytest.raises(RuntimeError, match="transformers-mblt release with mobilint-qwen3_5-dflash"):
+        DFlashRunner(_model(), max_model_len=64)
