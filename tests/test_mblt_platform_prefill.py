@@ -229,9 +229,7 @@ class TestMbltPlatformPrefill:
         config = _make_vllm_config(
             {"global4": 256},
             loader_extra_config={},
-            hf_config=_ToDictConfig(
-                {"model_type": "mobilint-qwen3_vl", "text_config": {"npu_max_batch_size": 16}}
-            ),
+            hf_config=_ToDictConfig({"model_type": "mobilint-qwen3_vl", "text_config": {"npu_max_batch_size": 16}}),
         )
 
         assert resolve_model_max_batch_size(config) == 16
@@ -317,43 +315,43 @@ class TestMbltPlatformPrefill:
         config = _make_vllm_config({"single": 64}, loader_core_mode="global4")
         assert resolve_npu_prefill_chunk_size(config) is None
 
-    def test_caps_batch_model_prefill_to_128(self) -> None:
+    def test_keeps_batch_model_prefill_value(self) -> None:
         config = _make_vllm_config({"single": 256}, hf_core_mode="single", max_batch_size=32)
-        assert resolve_effective_npu_prefill_chunk_size(config) == 128
+        assert resolve_effective_npu_prefill_chunk_size(config) == 256
 
     def test_keeps_non_batch_model_prefill_value(self) -> None:
         config = _make_vllm_config({"single": 256}, hf_core_mode="single")
         assert resolve_effective_npu_prefill_chunk_size(config) == 256
 
-    def test_caps_non_single_batch_model_prefill_value(self) -> None:
+    def test_keeps_non_single_batch_model_prefill_value(self) -> None:
         config = _make_vllm_config({"global4": 256}, loader_core_mode="global4", max_batch_size=32)
-        assert resolve_effective_npu_prefill_chunk_size(config) == 128
+        assert resolve_effective_npu_prefill_chunk_size(config) == 256
 
-    def test_platform_caps_scheduler_prefill_for_batch_model(self) -> None:
+    def test_platform_sizes_scheduler_prefill_from_batch_model_chunk(self) -> None:
         config = _make_vllm_config({"single": 256}, hf_core_mode="single", max_batch_size=32)
         MbltPlatform.check_and_update_config(config)
         assert config.scheduler_config.chunked_prefill_enabled
-        assert config.scheduler_config.max_num_batched_tokens == 4096
+        assert config.scheduler_config.max_num_batched_tokens == 256 * 32
         assert config.scheduler_config.max_num_seqs == 32
         assert config.scheduler_config.max_num_partial_prefills == 32
         assert config.scheduler_config.max_long_partial_prefills == 32
-        assert config.scheduler_config.long_prefill_token_threshold == 128
+        assert config.scheduler_config.long_prefill_token_threshold == 256
 
     def test_platform_scales_scheduler_prefill_budget_for_batch_model(self) -> None:
         config = _make_vllm_config({"single": 256}, hf_core_mode="single", max_batch_size=16)
         MbltPlatform.check_and_update_config(config)
         assert config.scheduler_config.chunked_prefill_enabled
-        assert config.scheduler_config.max_num_batched_tokens == 2048
+        assert config.scheduler_config.max_num_batched_tokens == 256 * 16
         assert config.scheduler_config.max_num_seqs == 16
         assert config.scheduler_config.max_num_partial_prefills == 16
         assert config.scheduler_config.max_long_partial_prefills == 16
-        assert config.scheduler_config.long_prefill_token_threshold == 128
+        assert config.scheduler_config.long_prefill_token_threshold == 256
 
     def test_platform_keeps_aggregate_budget_and_per_request_worker_cap_for_batch_model(self) -> None:
         config = _make_vllm_config({"single": 256}, hf_core_mode="single", max_batch_size=16)
         MbltPlatform.check_and_update_config(config)
-        assert config.scheduler_config.max_num_batched_tokens == 128 * 16
-        assert config.scheduler_config.long_prefill_token_threshold == 128
+        assert config.scheduler_config.max_num_batched_tokens == 256 * 16
+        assert config.scheduler_config.long_prefill_token_threshold == 256
 
     def test_platform_scales_scheduler_prefill_budget_for_user_seq_limit(self) -> None:
         config = _make_vllm_config(
@@ -364,11 +362,11 @@ class TestMbltPlatformPrefill:
         )
         MbltPlatform.check_and_update_config(config)
         assert config.scheduler_config.chunked_prefill_enabled
-        assert config.scheduler_config.max_num_batched_tokens == 1024
+        assert config.scheduler_config.max_num_batched_tokens == 256 * 8
         assert config.scheduler_config.max_num_seqs == 8
         assert config.scheduler_config.max_num_partial_prefills == 8
         assert config.scheduler_config.max_long_partial_prefills == 8
-        assert config.scheduler_config.long_prefill_token_threshold == 128
+        assert config.scheduler_config.long_prefill_token_threshold == 256
 
     def test_platform_overrides_batch_long_prefill_threshold_to_chunk_size(self) -> None:
         config = _make_vllm_config(
@@ -378,7 +376,7 @@ class TestMbltPlatformPrefill:
             scheduler_long_prefill_token_threshold=4096,
         )
         MbltPlatform.check_and_update_config(config)
-        assert config.scheduler_config.long_prefill_token_threshold == 128
+        assert config.scheduler_config.long_prefill_token_threshold == 256
 
     def test_platform_warns_when_max_num_seqs_exceeds_model_batch_size(self, caplog) -> None:
         caplog.set_level(logging.WARNING, logger="vllm_mblt.mblt_platform")
@@ -453,11 +451,11 @@ class TestMbltPlatformPrefill:
         assert resolve_npu_prefill_chunk_size(config) is None
         assert "Could not resolve npu_prefill_chunk_size" in caplog.text
 
-    def test_auto_core_mode_batch_model_clamps_effective_chunk_size(self) -> None:
-        config = _make_vllm_config({"global8": 512}, hf_core_mode="auto", max_batch_size=16)
+    def test_auto_core_mode_batch_model_uses_its_only_chunk_entry(self) -> None:
+        config = _make_vllm_config({"global8": 256}, hf_core_mode="auto", max_batch_size=16)
 
-        assert resolve_npu_prefill_chunk_size(config) == 512
-        assert resolve_effective_npu_prefill_chunk_size(config) == 128
+        assert resolve_npu_prefill_chunk_size(config) == 256
+        assert resolve_effective_npu_prefill_chunk_size(config) == 256
 
     def test_platform_reports_pin_memory_unavailable(self, monkeypatch) -> None:
         from vllm.utils.platform_utils import is_pin_memory_available

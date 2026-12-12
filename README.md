@@ -293,8 +293,8 @@ If a model config includes `npu_prefill_chunk_size`, `vllm-mblt` uses it to tune
   dict holds exactly one usable entry, that entry is used — a global-scheme batch mxq ships only the mode it
   was compiled for. Multiple entries under `"auto"` are not guessed.
 - If no matching value is found, `vllm-mblt` falls back to `128`.
-- For batch-compiled models with `max_batch_size > 1`, the effective chunked prefill limit is clamped to `128`
-  to match the qbruntime batch execution limit used by the worker.
+- Batch-compiled models (`max_batch_size > 1`) use the value as written: a batch MXQ's chunk is the prefill step
+  it was compiled for (its `maxCoreDataLength`), so it is not clamped.
 
 Example model config:
 
