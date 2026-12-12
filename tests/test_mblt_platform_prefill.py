@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 from vllm_mblt.mblt_platform import (
     MbltPlatform,
-    resolve_encoder_input_tokens_per_step,
     resolve_effective_npu_prefill_chunk_size,
+    resolve_encoder_input_tokens_per_step,
     resolve_model_max_batch_size,
     resolve_npu_prefill_chunk_size,
 )

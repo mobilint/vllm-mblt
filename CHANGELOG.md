@@ -4,6 +4,14 @@
 
 ### Added
 
+- DFlash serving for `mobilint-qwen3_5-dflash` releases (`MobilintQwen3_5DFlashForCausalLM`, e.g.
+  Qwen3.5-9B DFlash). Each step runs one round: the block draft proposes 15 tokens, the target verifies them in one
+  call, and the accepted tokens plus the target's next token are returned together. Greedy output equals
+  transformers-mblt `generate()` token for token; `temperature`, `top_k`, `top_p` and `seed` sample by speculative
+  sampling. The target and draft MXQs hold one sequence, so the platform sets `max_num_seqs` to 1, turns prefix
+  caching off and clamps `max_model_len` to `npu_max_cache - dflash_block_size` (4077 for the 9B build). Needs a
+  transformers-mblt release with `transformers_mblt.utils.dflash` (after 0.8.0).
+
 - `encoder_input_tokens_per_step` in `--model-loader-extra-config`, or the `VLLM_MBLT_ENCODER_INPUT_TOKENS_PER_STEP`
   environment variable, sets the scheduler's multimodal encoder budget per step (vLLM's
   `max_num_encoder_input_tokens`, which has no CLI flag and defaults to `max_num_batched_tokens`). vLLM raises

@@ -28,7 +28,7 @@ artifacts can be served through familiar vLLM commands and OpenAI-compatible API
 - **Out-of-tree vLLM plugin**: registers the `mblt` platform without patching vLLM itself.
 - **Mobilint NPU worker**: dispatches text-generation and multimodal execution to Mobilint runtime models.
 - **Model registry integration**: supports Mobilint wrappers for Llama, HyperCLOVAX, EXAONE/EXAONE4, Qwen2/3,
-  Qwen2/3-VL, Qwen3-ASR, Qwen3-MoE, and EAGLE-3 (Llama, Qwen2, Qwen3) families.
+  Qwen2/3-VL, Qwen3-ASR, Qwen3-MoE, EAGLE-3 (Llama, Qwen2, Qwen3) and Qwen3.5 DFlash families.
 - **Runtime-aware scheduling**: reads model-configured `npu_prefill_chunk_size` and `max_batch_size` values to
   tune chunked prefill and scheduler concurrency automatically.
 - **vLLM benchmark compatibility**: works with `vllm serve`, `vllm bench serve`, and `vllm bench throughput`.
@@ -216,6 +216,29 @@ Current Mobilint EAGLE-3 notes:
   structured output are refused with HTTP 400. Token prompts only: no prompt embeddings or multimodal data.
 - Greedy output matches transformers-mblt `generate()` in the same environment. EAGLE3-JPharmatron-7B decodes at
   about 11.9 tokens/s on one Aries.
+
+### 7. Serve a DFlash Model
+
+DFlash releases pair a Qwen3.5 target MXQ with a block-draft MXQ (`model_type` `mobilint-qwen3_5-dflash`):
+
+```bash
+vllm serve <Qwen3.5 DFlash repo or local path> --trust-remote-code
+```
+
+Current Mobilint DFlash notes:
+
+- Each step runs one round: the draft proposes `dflash_block_size - 1` (15) tokens from the target's features, the
+  target verifies them in one call and its Gated DeltaNet state is replayed to the accepted length. The accepted
+  tokens and the target's next token come back together, so a streamed response arrives a few tokens per chunk.
+- Requires a transformers-mblt release with `mobilint-qwen3_5-dflash` (`transformers_mblt.utils.dflash`).
+- One sequence at a time: the target and draft MXQs keep the sequence's state on the NPU, so the scheduler runs
+  one request per step (`max_num_seqs` 1) and prefix caching is turned off. `max_model_len` is clamped to
+  `npu_max_cache - dflash_block_size` (4077 for the 9B build), the room a round needs past the last token.
+- Requests sample with `temperature`, `top_k` and `top_p`, by speculative sampling, and honor `seed`. Logprobs,
+  penalties, `min_p`, `min_tokens`, `logit_bias`, `allowed_token_ids`, `bad_words`, logits processors and structured
+  output are refused with HTTP 400. Token prompts only.
+- Greedy output matches transformers-mblt `generate()` token for token. Qwen3.5 chat templates think by default;
+  pass `"chat_template_kwargs": {"enable_thinking": false}` for direct answers.
 
 ## Runtime Tuning
 
