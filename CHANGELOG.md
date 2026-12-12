@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Changed
+
+- A batch model (`max_batch_size > 1`) now prefills with the `npu_prefill_chunk_size` its config declares for the
+  core mode, like transformers-mblt, instead of clamping it to 128. A batch MXQ compiled with a 256-token prefill
+  step (`maxCoreDataLength` 256) failed on the NPU when fed 128-token chunks. A package whose config declares a
+  chunk larger than its MXQ's step must correct its config.
+
 ### Added
 
 - DFlash serving for `mobilint-qwen3_5-dflash` releases (`MobilintQwen3_5DFlashForCausalLM`, e.g.

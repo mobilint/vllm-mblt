@@ -19,7 +19,6 @@ from vllm_mblt.data_parallel import (
 
 logger = init_logger(f"vllm.{__name__}")
 
-SINGLE_CORE_BATCH_MODEL_MAX_PREFILL_CHUNK_SIZE = 128
 _MULTIMODAL_HF_MODEL_TYPES = frozenset(
     {
         "mobilint-qwen2_vl",
@@ -335,23 +334,14 @@ def resolve_npu_prefill_chunk_size(vllm_config: "VllmConfig") -> int | None:
 
 
 def resolve_effective_npu_prefill_chunk_size(vllm_config: "VllmConfig") -> int:
+    """The prefill step the scheduler sizes: the artifact's own chunk for its core mode.
+
+    A batch MXQ's chunk is the step it was compiled for (its maxCoreDataLength), so it is
+    used as written, not clamped; only an artifact that declares none falls back to 128.
+    """
     resolved_chunk_size = resolve_npu_prefill_chunk_size(vllm_config)
     if resolved_chunk_size is None:
         return 128
-
-    resolved_max_batch_size = resolve_model_max_batch_size(vllm_config)
-    if (
-        resolved_max_batch_size is not None
-        and resolved_max_batch_size > 1
-        and resolved_chunk_size > SINGLE_CORE_BATCH_MODEL_MAX_PREFILL_CHUNK_SIZE
-    ):
-        logger.warning(
-            "Clamping model-configured chunked prefill size from %d to %d for batch execution.",
-            resolved_chunk_size,
-            SINGLE_CORE_BATCH_MODEL_MAX_PREFILL_CHUNK_SIZE,
-        )
-        return SINGLE_CORE_BATCH_MODEL_MAX_PREFILL_CHUNK_SIZE
-
     return resolved_chunk_size
 
 
