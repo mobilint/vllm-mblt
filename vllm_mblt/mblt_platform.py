@@ -23,8 +23,15 @@ _MULTIMODAL_HF_MODEL_TYPES = frozenset(
     {
         "mobilint-qwen2_vl",
         "mobilint-qwen3_vl",
+        "mobilint-qwen3_5",
     }
 )
+# Qwen3.5 language MXQs keep each sequence's Gated DeltaNet recurrent state and convolution history on the device
+# (FixedTailCache buffers next to the KV). The state only moves forward: a cache row can continue from the length it
+# was last written at or start over from 0, never resume from a shorter prefix.
+_RECURRENT_STATE_HF_MODEL_TYPES = frozenset({"mobilint-qwen3_5", "mobilint-qwen3_5_text"})
+# A static Qwen3.5 vision-language release: one image of the compiled size per prompt, at the compiled KV slots.
+_QWEN3_5_STATIC_VL_HF_MODEL_TYPE = "mobilint-qwen3_5"
 # MoE releases cannot be compiled as batch MXQs, so they serve one sequence at a time.
 _MIXTURE_OF_EXPERTS_HF_MODEL_TYPES = frozenset({"mobilint-qwen3_moe"})
 # KV capacity (max_cache_size) of the released Qwen3-30B-A3B shared MXQs; the artifact config declares 40960.
@@ -186,6 +193,30 @@ def _unsupported_round_sampling(params: object, *, seeded: bool = False) -> list
         ("structured_outputs", getattr(params, "structured_outputs", None) is not None),
     )
     return [name for name, is_set in checks if is_set]
+
+
+def has_recurrent_state(hf_config: object) -> bool:
+    """Whether the model's sequences carry an on-device recurrent state that cannot be rewound (Qwen3.5)."""
+    return _get_config_field_value(hf_config, "model_type") in _RECURRENT_STATE_HF_MODEL_TYPES
+
+
+def resolve_qwen3_5_image_slots(hf_config: object) -> tuple[int, int]:
+    """``(offset, length)``: the KV slots a static Qwen3.5 release's image placeholders must take.
+
+    The language MXQ bakes the M-RoPE table of that one prompt layout, so the values come from the release's
+    ``config.json`` (``static_image_token_offset``, ``static_image_token_length``) as transformers-mblt reads them,
+    without loader overrides.
+    """
+    values = []
+    for name, minimum in (("static_image_token_offset", 0), ("static_image_token_length", 1)):
+        value = _get_config_field_value(hf_config, name)
+        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            raise ValueError(
+                f"A static Qwen3.5 release must set {name} in config.json: its language MXQ bakes the M-RoPE table "
+                f"of one image layout. Got {value!r}."
+            )
+        values.append(value)
+    return values[0], values[1]
 
 
 def _is_qwen3_asr_hf_config(hf_config: object) -> bool:
@@ -439,6 +470,18 @@ def _has_static_image_position(vllm_config: "VllmConfig") -> bool:
     )
 
 
+def _holds_one_image_at(processed_inputs: object, expected: tuple[int, int]) -> bool:
+    """Whether a rendered prompt holds exactly one image, all of whose tokens sit at ``expected`` (offset, length)."""
+    inputs = processed_inputs if isinstance(processed_inputs, dict) else {}
+    placeholders = inputs.get("mm_placeholders") or {}
+    images = placeholders.get("image", [])
+    if len(images) != 1 or any(items for kind, items in placeholders.items() if kind != "image"):
+        return False
+    image = images[0]
+    mask = getattr(image, "is_embed", None)
+    return (int(image.offset), int(image.length)) == expected and (mask is None or bool(mask.all()))
+
+
 class MbltPlatform(Platform):
     _enum = PlatformEnum.OOT
     device_type = "cpu"
@@ -507,19 +550,25 @@ class MbltPlatform(Platform):
                 expected = resolve_static_image_position(config)
             except ValueError as exc:
                 raise VLLMValidationError(str(exc), parameter="model") from exc
-            inputs = processed_inputs if isinstance(processed_inputs, dict) else {}
-            placeholders = inputs.get("mm_placeholders") or {}
-            images = placeholders.get("image", [])
-            other_modalities = any(items for kind, items in placeholders.items() if kind != "image")
-            valid = len(images) == 1 and not other_modalities
-            if valid:
-                image = images[0]
-                mask = getattr(image, "is_embed", None)
-                valid = (int(image.offset), int(image.length)) == expected and (mask is None or bool(mask.all()))
-            if not valid:
+            if not _holds_one_image_at(processed_inputs, expected):
                 raise VLLMValidationError(
                     "Static Qwen3-VL batch requires one image at the compiled placeholder position "
                     f"offset={expected[0]}, length={expected[1]}, with all image tokens.",
+                    parameter="messages",
+                )
+        if getattr(hf_config, "model_type", None) == _QWEN3_5_STATIC_VL_HF_MODEL_TYPE:
+            # transformers-mblt checks the same layout in its forward, which the worker bypasses: it feeds the
+            # language model merged embeddings. A text-only prompt would also run on the image layout's positions.
+            try:
+                expected = resolve_qwen3_5_image_slots(hf_config)
+            except ValueError as exc:
+                raise VLLMValidationError(str(exc), parameter="model") from exc
+            if not _holds_one_image_at(processed_inputs, expected):
+                raise VLLMValidationError(
+                    "Static Qwen3.5 requires one image at the compiled placeholder position "
+                    f"offset={expected[0]}, length={expected[1]}: the image must open the first user turn, with no "
+                    "system prompt, tools or text before it. Text-only prompts, video and further images are "
+                    "refused; serve text with the text-only release.",
                     parameter="messages",
                 )
 
@@ -606,6 +655,11 @@ class MbltPlatform(Platform):
         if cls._serving_rounds and cache_config.enable_prefix_caching:
             # Each EAGLE-3 or DFlash request feeds its whole prompt; a prefix hit would only skip vLLM steps.
             logger.info("Disabling prefix caching for %s: every request feeds its whole prompt.", cls._serving_rounds)
+            cache_config.enable_prefix_caching = False
+        if has_recurrent_state(_get_hf_config(vllm_config)) and cache_config.enable_prefix_caching:
+            # A prefix hit resumes from the hit length, but the Gated DeltaNet state on the device has consumed
+            # the whole earlier sequence and cannot be moved back to it.
+            logger.info("Disabling prefix caching for Qwen3.5: its recurrent state cannot resume from a prefix.")
             cache_config.enable_prefix_caching = False
 
         # vLLM 0.11.2's front end records a multimodal item as sent to the engine before the

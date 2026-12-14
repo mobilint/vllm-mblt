@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Qwen3.5 serving for text-only (`mobilint-qwen3_5_text`, `MobilintQwen3_5ForCausalLM`) and static vision-language
+  (`mobilint-qwen3_5`, `MobilintQwen3_5ForConditionalGeneration`) releases, whose language MXQ keeps each sequence's
+  Gated DeltaNet state on the NPU. The state cannot be rewound, so the platform turns prefix caching off, the worker
+  keeps no prefix snapshot and recomputes a request from an empty cache rather than resume it from fewer tokens than
+  its cache holds. Static vision-language requests must hold one image at the compiled placeholder slots
+  (`static_image_token_offset`, `static_image_token_length`); others, including text-only prompts and a system prompt
+  before the image, get HTTP 400. Qwen3.5 loads in its config's dtype rather than float32. Needs a transformers-mblt
+  release with `transformers_mblt.models.qwen3_5` (after 0.8.0).
+
+### Changed
+
+- With prefix caching off, model loading no longer times prefill calls for the prefix-cache cost model, which only
+  decides snapshot loads.
+
 ## 0.11.0
 
 ### Changed
