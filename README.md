@@ -28,7 +28,7 @@ artifacts can be served through familiar vLLM commands and OpenAI-compatible API
 - **Out-of-tree vLLM plugin**: registers the `mblt` platform without patching vLLM itself.
 - **Mobilint NPU worker**: dispatches text-generation and multimodal execution to Mobilint runtime models.
 - **Model registry integration**: supports Mobilint wrappers for Llama, HyperCLOVAX, EXAONE/EXAONE4, Qwen2/3,
-  Qwen2/3-VL, Qwen3-ASR, Qwen3-MoE, EAGLE-3 (Llama, Qwen2, Qwen3) and Qwen3.5 DFlash families.
+  Qwen2/3-VL, Qwen3.5, Qwen3-ASR, Qwen3-MoE, EAGLE-3 (Llama, Qwen2, Qwen3) and Qwen3.5 DFlash families.
 - **Runtime-aware scheduling**: reads model-configured `npu_prefill_chunk_size` and `max_batch_size` values to
   tune chunked prefill and scheduler concurrency automatically.
 - **vLLM benchmark compatibility**: works with `vllm serve`, `vllm bench serve`, and `vllm bench throughput`.
@@ -240,6 +240,27 @@ Current Mobilint DFlash notes:
 - Greedy output matches transformers-mblt `generate()` token for token. Qwen3.5 chat templates think by default;
   pass `"chat_template_kwargs": {"enable_thinking": false}` for direct answers.
 
+### 8. Serve a Qwen3.5 Model
+
+Text-only (`mobilint-qwen3_5_text`) and static vision-language (`mobilint-qwen3_5`) Qwen3.5 releases:
+
+```bash
+vllm serve <Qwen3.5 repo or local path> --trust-remote-code
+```
+
+Current Mobilint Qwen3.5 notes:
+
+- Requires a transformers-mblt release with `transformers_mblt.models.qwen3_5` and qbruntime 1.6.0 or later.
+- The language MXQ keeps each sequence's Gated DeltaNet state on the NPU, and that state cannot go back to an
+  earlier token. Prefix caching is therefore turned off, and a preempted request recomputes its tokens.
+- A static vision-language release is compiled for one image size and one prompt layout (`static_image_size`,
+  `static_image_token_offset`, `static_image_token_length` in `config.json`). The first user turn must start with
+  exactly one image, which the processor resizes to the compiled size; later turns may add text. A system prompt or
+  tools, text before the image, a second image, video and text-only prompts get HTTP 400. Serve text with the
+  text-only release.
+- Qwen3.5 chat templates think by default; pass `"chat_template_kwargs": {"enable_thinking": false}` for direct
+  answers.
+
 ## Runtime Tuning
 
 ### Runtime Layout Overrides
@@ -279,6 +300,12 @@ vllm serve mobilint/Qwen3-30B-A3B \
 
 For VLM-specific MXQ path overrides, use `vision_mxq_path` and/or `text_mxq_path`; a single top-level `mxq_path`
 is only meaningful for single-module text models.
+
+Qwen3.5 packages that explicitly declare a vision-output basis correction may override its matrix with
+`vision_output_r1_path` in `--model-loader-extra-config`. This requires a transformers-mblt build supporting that
+opt-in field. Relative paths resolve against the model package through transformers-mblt; the package's existing
+config is used when no override is given. This key corrects vision output only: it is not expanded into a text
+option and does not rotate text embeddings or the full combined input tensor.
 
 ### Chunked Prefill Auto-Tuning
 

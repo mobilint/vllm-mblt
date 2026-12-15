@@ -51,3 +51,6 @@ def register_model():
     ModelRegistry.register_model(
         "MobilintQwen3_5DFlashForCausalLM", "vllm_mblt.models.modeling_dflash:MobilintQwen3_5DFlashForCausalLM"
     )
+
+    for architecture in ("MobilintQwen3_5ForCausalLM", "MobilintQwen3_5ForConditionalGeneration"):
+        ModelRegistry.register_model(architecture, f"vllm_mblt.models.modeling_qwen3_5:{architecture}")

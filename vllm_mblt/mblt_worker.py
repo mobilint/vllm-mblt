@@ -44,7 +44,12 @@ from vllm_mblt.dflash_runtime import DFlashRunner, is_dflash_model
 from vllm_mblt.eagle3_runtime import Eagle3Runner, is_eagle3_model
 from vllm_mblt.encoder_cache import EncodedVisionItem, EncoderOutputCache
 from vllm_mblt.host_threads import apply_engine_host_thread_defaults
-from vllm_mblt.mblt_platform import resolve_model_max_batch_size, resolve_static_image_position
+from vllm_mblt.mblt_platform import (
+    has_recurrent_state,
+    resolve_model_max_batch_size,
+    resolve_qwen3_5_image_slots,
+    resolve_static_image_position,
+)
 from vllm_mblt.models.modeling_vl_utils import QWEN3_VL_MAX_VISION_TOKENS
 from vllm_mblt.moe_runtime import MbltMoECacheModel, is_mixture_of_experts_model
 from vllm_mblt.request_cache import RequestCacheSlots, join_request_caches
@@ -111,6 +116,7 @@ _MULTIMODAL_HF_MODEL_TYPES = frozenset(
     {
         "mobilint-qwen2_vl",
         "mobilint-qwen3_vl",
+        "mobilint-qwen3_5",
     }
 )
 
@@ -141,7 +147,7 @@ _MBLT_BACKEND_KWARG_PREFIXES = (
 )
 _MBLT_BACKEND_KWARG_NAMES = frozenset(
     f"{prefix}{field}" for prefix in _MBLT_BACKEND_KWARG_PREFIXES for field in _MBLT_BACKEND_KWARG_FIELDS
-) | {"num_expert_workers"}
+) | {"num_expert_workers", "vision_output_r1_path"}
 _MULTIMODAL_SHARED_BACKEND_KWARG_FIELDS = _MBLT_BACKEND_KWARG_FIELDS - {"mxq_path"}
 _MULTIMODAL_BACKEND_PREFIXES = ("vision_", "text_")
 
@@ -161,6 +167,11 @@ def _is_multimodal_hf_config(hf_config: object) -> bool:
 def _is_qwen3_vl_hf_config(hf_config: object) -> bool:
     model_type = getattr(hf_config, "model_type", None)
     return model_type == "mobilint-qwen3_vl"
+
+
+def _is_qwen3_5_hf_config(hf_config: object) -> bool:
+    """A Qwen3.5 release, text-only or vision-language."""
+    return getattr(hf_config, "model_type", None) in ("mobilint-qwen3_5", "mobilint-qwen3_5_text")
 
 
 def _normalize_model_kwargs_for_hf_config(
@@ -661,6 +672,10 @@ class MbltWorker(WorkerBase):
             if self._supports_deepstack_input() and callable(deepstack_cache_kwargs):
                 # Qwen3-VL decodes on a deepstack cache, sized by its text decoder.
                 cache_cls, cache_kwargs = MobilintDeepStackCache, deepstack_cache_kwargs()
+            elif self._has_recurrent_state():
+                # Qwen3.5's cache tracks how many tokens each row's recurrent state consumed, and its forward
+                # refuses a row moved back below that.
+                cache_cls = self._forward_model().get_mobilint_cache_cls()
             if self._is_batch_model():
                 models = self._get_cache_models()
                 k_per_model = max(1, int(getattr(self.cache_backend, "k_per_model", self.max_batch_size) or 1))
@@ -702,11 +717,19 @@ class MbltWorker(WorkerBase):
         return cap
 
     def _prefix_caching_enabled(self) -> bool:
+        if self._has_recurrent_state():
+            # The platform turns it off as well: a prefix snapshot shorter than the sequence its slot ran would
+            # resume a recurrent state that has consumed more tokens than the snapshot holds.
+            return False
         # MbltPlatform.check_and_update_config turns an unset (None) value
         # into True, so treat None the same way here.
         cache_config = getattr(self.vllm_config, "cache_config", None)
         enabled = getattr(cache_config, "enable_prefix_caching", None)
         return True if enabled is None else bool(enabled)
+
+    def _has_recurrent_state(self) -> bool:
+        """Whether each sequence keeps an on-device recurrent state that cannot be rewound (Qwen3.5)."""
+        return has_recurrent_state(getattr(getattr(self, "model_config", None), "hf_config", None))
 
     def _is_batch_model(self) -> bool:
         return self.max_batch_size > 1
@@ -904,7 +927,7 @@ class MbltWorker(WorkerBase):
         expected_static_position = getattr(self, "_static_batch_image_position", None)
         if not mm_features:
             if expected_static_position is not None:
-                raise RuntimeError("Static Qwen3-VL batch requests must include their compiled-layout image.")
+                raise RuntimeError("Static vision-language requests must include their compiled-layout image.")
             return
 
         if self._supports_dynamic_qwen3_vl_inputs():
@@ -945,7 +968,7 @@ class MbltWorker(WorkerBase):
             mask = position[2]
             if position[:2] != expected_static_position or (mask is not None and not all(mask)):
                 raise RuntimeError(
-                    "Static Qwen3-VL batch image position does not match the compiled layout: "
+                    "Static image position does not match the compiled layout: "
                     f"expected offset={offset}, length={length}, all image tokens; got {position}."
                 )
         positions_by_session = getattr(self, "_vlm_image_positions_by_session", None)
@@ -1170,7 +1193,8 @@ class MbltWorker(WorkerBase):
 
     def _calibrate_prefix_cache_prefill_costs(self) -> None:
         cost_model = self._ensure_prefix_cache_cost_model()
-        if not cost_model.auto_threshold_enabled:
+        if not cost_model.auto_threshold_enabled or not self._prefix_caching_enabled():
+            # Without prefix caching no snapshot is kept, so no load decision ever reads these costs.
             return
         if os.getenv("VLLM_MBLT_PREFIX_CACHE_CALIBRATE", "1") in {"0", "false", "FALSE", "False"}:
             return
@@ -2166,6 +2190,14 @@ class MbltWorker(WorkerBase):
                 self._static_batch_image_position = resolve_static_image_position(self.vllm_config)
             except ValueError as exc:
                 raise RuntimeError(str(exc)) from exc
+        hf_config = getattr(getattr(self, "model_config", None), "hf_config", None)
+        if getattr(hf_config, "model_type", None) == "mobilint-qwen3_5":
+            # Every static Qwen3.5 request, batch or not, must hold its image at the compiled slots; the front end
+            # refuses others with HTTP 400 and this is the worker's backstop.
+            try:
+                self._static_batch_image_position = resolve_qwen3_5_image_slots(hf_config)
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
 
     def _is_audio_text_model(self) -> bool:
         model_type = getattr(getattr(getattr(self, "model_config", None), "hf_config", None), "model_type", None)
@@ -2618,6 +2650,8 @@ class MbltWorker(WorkerBase):
 
         if self._num_prompt_logprobs(req_state.sampling_params) is None:
             return None
+        if self._omit_prompt_logprobs_without_replay(req_state):
+            return None
 
         prompt_token_ids = req_state.prompt_token_ids
         num_prompt_tokens = len(prompt_token_ids)
@@ -2683,6 +2717,21 @@ class MbltWorker(WorkerBase):
             return None
         return np.stack(rows, axis=0)
 
+    def _omit_prompt_logprobs_without_replay(self, req_state: RequestState) -> bool:
+        """Give up the request's prompt logprobs instead of replaying its prompt, on a recurrent-state model.
+
+        The replay runs the prompt again on the request's own cache and then moves the cache back to where it was,
+        which a recurrent state cannot follow. Such a model gets per-position logits from a full-logits MXQ or the
+        1-token microsteps instead, so this only guards a path the step does not take.
+        """
+        if not self._has_recurrent_state():
+            return False
+        logger.warning_once(
+            "Prompt logprobs are omitted: replaying the prompt would rewind the Qwen3.5 recurrent state on the NPU."
+        )
+        req_state.next_prompt_logprob_pos = len(req_state.prompt_token_ids)
+        return True
+
     def _make_prompt_logprobs_fallback_replay_state(
         self,
         output_index: int,
@@ -2692,6 +2741,8 @@ class MbltWorker(WorkerBase):
         cache_id: int,
     ) -> Optional[PromptLogprobFallbackReplayState]:
         if self._num_prompt_logprobs(req_state.sampling_params) is None:
+            return None
+        if self._omit_prompt_logprobs_without_replay(req_state):
             return None
 
         prompt_token_ids = req_state.prompt_token_ids
@@ -3182,6 +3233,19 @@ class MbltWorker(WorkerBase):
         )
 
         own_tokens = int(own_cache.get_seq_length())
+        recurrent = self._has_recurrent_state()
+        if recurrent and own_tokens > target_tokens:
+            # The recurrent state has consumed all of the cache's tokens and cannot resume from fewer: recompute the
+            # prefix from an empty cache, whose first infer zeroes the state.
+            logger.warning(
+                "MBLT request cache for req_id=%s holds %d tokens, more than the %d the scheduler resumes from; "
+                "its recurrent state cannot rewind, so the prefix is recomputed from the start.",
+                request.req_id,
+                own_tokens,
+                target_tokens,
+            )
+            own_cache.reset()
+            return RuntimeCacheLoadResult(matched_tokens=0, cache_miss=True, action="cache-miss")
         if own_tokens >= target_tokens:
             return RuntimeCacheLoadResult(
                 matched_tokens=target_tokens,
@@ -3206,6 +3270,9 @@ class MbltWorker(WorkerBase):
             live_prefix_incomplete=own_tokens > 0,
             live_cache_tokens=own_tokens if own_tokens > 0 else None,
         )
+        if recurrent:
+            # Prefix snapshots are never kept for these models (prefix caching is off): continue from the own cache.
+            return fallback
 
         cost_model = self._ensure_prefix_cache_cost_model()
         match = self.runtime_cache.choose_snapshot(request)
@@ -3583,11 +3650,12 @@ class MbltWorker(WorkerBase):
 
         hf_config = getattr(self.model_config, "hf_config", None)
         model_kwargs = _normalize_model_kwargs_for_hf_config(model_kwargs, hf_config)
-        if "dtype" not in model_kwargs and "torch_dtype" not in model_kwargs:
+        if "dtype" not in model_kwargs and "torch_dtype" not in model_kwargs and not _is_qwen3_5_hf_config(hf_config):
             # transformers 5 loads in the config's dtype (bfloat16 for most releases) where transformers 4 loaded
             # float32. The host-side weights (embeddings, vision projections) of some releases are stored in
             # float32, and rounding them to bfloat16 changes what the NPU receives and the greedy output. Keep
-            # transformers 4's float32 unless the loader config names a dtype.
+            # transformers 4's float32 unless the loader config names a dtype. Qwen3.5 releases came after
+            # transformers 5 and load in their config's dtype, as transformers-mblt does.
             model_kwargs["dtype"] = torch.float32
         model_kwargs = self._place_on_data_parallel_card(model_kwargs, hf_config)
         # Load the Hub revision vLLM read the config from, with the same code_revision. transformers-mblt resolves the
@@ -3650,6 +3718,7 @@ class MbltWorker(WorkerBase):
             "load_model:after_get_input_embeddings",
             start,
             embedding_type=type(self.input_embeddings).__name__,
+            embedding_dtype=str(getattr(getattr(self.input_embeddings, "weight", None), "dtype", None)),
         )
 
         start = time.perf_counter()
