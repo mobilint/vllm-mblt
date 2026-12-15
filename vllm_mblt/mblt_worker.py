@@ -147,7 +147,7 @@ _MBLT_BACKEND_KWARG_PREFIXES = (
 )
 _MBLT_BACKEND_KWARG_NAMES = frozenset(
     f"{prefix}{field}" for prefix in _MBLT_BACKEND_KWARG_PREFIXES for field in _MBLT_BACKEND_KWARG_FIELDS
-) | {"num_expert_workers"}
+) | {"num_expert_workers", "vision_output_r1_path"}
 _MULTIMODAL_SHARED_BACKEND_KWARG_FIELDS = _MBLT_BACKEND_KWARG_FIELDS - {"mxq_path"}
 _MULTIMODAL_BACKEND_PREFIXES = ("vision_", "text_")
 

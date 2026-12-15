@@ -405,7 +405,10 @@ class _StopLoading(Exception):
 def test_load_model_keeps_the_release_dtype(monkeypatch, model_type, auto_class) -> None:
     worker = MbltWorker.__new__(MbltWorker)
     worker.rank = worker.local_rank = 0
-    worker.load_config = SimpleNamespace(model_loader_extra_config={"core_mode": "global8"})
+    loader_kwargs = {"core_mode": "global8"}
+    if model_type == "mobilint-qwen3_5":
+        loader_kwargs["vision_output_r1_path"] = "global_rotation.raw-basis.f64.npy"
+    worker.load_config = SimpleNamespace(model_loader_extra_config=loader_kwargs)
     worker.model_config = SimpleNamespace(
         model="Qwen3.5-2B", hf_config=SimpleNamespace(model_type=model_type), model_kwargs={}, hf_overrides={}
     )
@@ -424,6 +427,9 @@ def test_load_model_keeps_the_release_dtype(monkeypatch, model_type, auto_class)
     assert "dtype" not in kwargs  # transformers loads the config's dtype, as transformers-mblt does
     if model_type == "mobilint-qwen3_5":
         assert kwargs["text_core_mode"] == kwargs["vision_core_mode"] == "global8"
+        assert kwargs["vision_output_r1_path"] == "global_rotation.raw-basis.f64.npy"
+        assert "output_r1_path" not in kwargs
+        assert "text_output_r1_path" not in kwargs
     else:
         assert kwargs["core_mode"] == "global8"
 

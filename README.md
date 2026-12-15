@@ -301,6 +301,12 @@ vllm serve mobilint/Qwen3-30B-A3B \
 For VLM-specific MXQ path overrides, use `vision_mxq_path` and/or `text_mxq_path`; a single top-level `mxq_path`
 is only meaningful for single-module text models.
 
+Qwen3.5 packages that explicitly declare a vision-output basis correction may override its matrix with
+`vision_output_r1_path` in `--model-loader-extra-config`. This requires a transformers-mblt build supporting that
+opt-in field. Relative paths resolve against the model package through transformers-mblt; the package's existing
+config is used when no override is given. This key corrects vision output only: it is not expanded into a text
+option and does not rotate text embeddings or the full combined input tensor.
+
 ### Chunked Prefill Auto-Tuning
 
 If a model config includes `npu_prefill_chunk_size`, `vllm-mblt` uses it to tune vLLM chunked prefill.
