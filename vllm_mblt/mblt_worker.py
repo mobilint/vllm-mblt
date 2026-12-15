@@ -3718,6 +3718,7 @@ class MbltWorker(WorkerBase):
             "load_model:after_get_input_embeddings",
             start,
             embedding_type=type(self.input_embeddings).__name__,
+            embedding_dtype=str(getattr(getattr(self.input_embeddings, "weight", None), "dtype", None)),
         )
 
         start = time.perf_counter()
