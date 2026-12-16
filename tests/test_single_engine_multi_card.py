@@ -70,6 +70,24 @@ def test_a_data_parallel_engine_reads_the_recorded_layout() -> None:
     assert single_engine_card_count(config) == 1
 
 
+def test_a_scalar_text_dev_no_overrides_the_shared_list() -> None:
+    config = _vlm_config({"dev_no": [0, 1, 2], "text_dev_no": 0})
+    assert single_engine_card_count(config) == 1
+    assert resolve_model_max_batch_size(config) == 16
+    assert single_engine_card_batch_kwargs(config) == {}
+    assert single_engine_card_count(_vlm_config({"dev_no": 0, "text_dev_no": [0, 1]})) == 2
+
+
+@pytest.mark.parametrize(
+    "model_type", ["mobilint-qwen3-eagle3", "mobilint-qwen3_5-dflash", "mobilint-qwen3_moe"]
+)
+def test_single_sequence_families_keep_one_card(model_type: str) -> None:
+    config = _vlm_config({"dev_no": [0, 1, 2]})
+    config.model_config.hf_config = SimpleNamespace(model_type=model_type, base_max_batch_size=1, max_batch_size=1)
+    assert single_engine_card_count(config) == 1
+    assert single_engine_card_batch_kwargs(config) == {}
+
+
 def test_encoder_images_per_step_sizes_the_budget_from_max_pixels(monkeypatch) -> None:
     for name in ("VLLM_MBLT_ENCODER_INPUT_TOKENS_PER_STEP", "VLLM_MBLT_ENCODER_IMAGES_PER_STEP"):
         monkeypatch.delenv(name, raising=False)

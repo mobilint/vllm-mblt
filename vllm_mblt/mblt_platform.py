@@ -485,7 +485,14 @@ def single_engine_card_count(vllm_config: "VllmConfig") -> int:
     engine loads one model per listed card and the scheduler runs the sum of their batches. An explicit
     ``max_batch_size`` / ``text_max_batch_size`` keeps its meaning (the total across cards), and data parallel gives
     each engine its own card instead.
+
+    EAGLE-3, DFlash and Mixture-of-Experts releases serve one sequence at a time, and their device lists place
+    their MXQs rather than adding capacity, so they always count one card. A ``text_dev_no`` set to one card
+    overrides a shared ``dev_no`` list, as it does when the model loads.
     """
+    hf_config = _get_hf_config(vllm_config)
+    if _round_model_label(hf_config) or _is_mixture_of_experts_hf_config(hf_config):
+        return 1
     extra_config = _get_model_loader_extra_config(vllm_config) or {}
     if any(extra_config.get(key) is not None for key in ("max_batch_size", "text_max_batch_size")):
         return 1
@@ -493,8 +500,9 @@ def single_engine_card_count(vllm_config: "VllmConfig") -> int:
         return 1
     for key in ("text_dev_no", "dev_no"):
         cards = extra_config.get(key)
-        if isinstance(cards, (list, tuple)):
-            return max(1, len(cards))
+        if cards is None:
+            continue
+        return max(1, len(cards)) if isinstance(cards, (list, tuple)) else 1
     return 1
 
 
