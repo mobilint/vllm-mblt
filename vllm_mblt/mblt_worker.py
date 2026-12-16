@@ -49,6 +49,7 @@ from vllm_mblt.mblt_platform import (
     resolve_model_max_batch_size,
     resolve_qwen3_5_image_slots,
     resolve_static_image_position,
+    single_engine_card_batch_kwargs,
 )
 from vllm_mblt.models.modeling_vl_utils import QWEN3_VL_MAX_VISION_TOKENS
 from vllm_mblt.moe_runtime import MbltMoECacheModel, is_mixture_of_experts_model
@@ -68,7 +69,7 @@ from vllm_mblt.runtime_cache import (
 )
 from vllm_mblt.sampling import HostTopKTopPSampler
 from vllm_mblt.tracing import TRACE_ENABLE_HINT, MbltTracer, resolve_trace_dir
-from vllm_mblt.vision_threads import VisionEncoderCallPool
+from vllm_mblt.vision_threads import VisionEncoderCallPool, VisionModelLease
 
 logger = init_logger(f"vllm.{__name__}")
 
@@ -594,8 +595,11 @@ class MbltWorker(WorkerBase):
     _vision_call_pool: Optional[VisionEncoderCallPool] = None
     _vision_images_per_call = 0
     _vision_pending_pixel_bytes = _VISION_BATCH_MAX_PIXEL_BYTES
-    # Image grids already encoded once on the worker thread; calls of other grids are not overlapped yet.
-    _vision_warmed_grids: frozenset = frozenset()
+    # (vision model index, image grid) pairs already encoded once on the worker thread; a grid's calls overlap only
+    # after every vision model ran it once.
+    _vision_warmed: frozenset = frozenset()
+    # Spreads concurrent encoder calls over the vision models when one engine drives several cards.
+    _vision_model_lease: Optional[VisionModelLease] = None
 
     def __init__(
         self,
@@ -1455,9 +1459,9 @@ class MbltWorker(WorkerBase):
         """Concurrent image encoder calls for the loaded vision MXQ when ``vision_encoder_threads`` is not set.
 
         Two calls per independent execution unit of the vision core mode (each target core in Single mode, each
-        target cluster in Global4 mode, the whole device in Global8 mode), so the host prepares the next call while
-        a unit runs. Only the dynamic Qwen3-VL vision MXQ has been measured; other models and core modes encode on
-        the worker thread.
+        target cluster in Global4 mode, the whole device in Global8 mode) on every loaded vision model (one per card
+        when one engine drives several cards), so the host prepares the next call while a unit runs. Only the
+        dynamic Qwen3-VL vision MXQ has been measured; other models and core modes encode on the worker thread.
         """
         if not self._supports_dynamic_qwen3_vl_inputs():
             return 1
@@ -1472,7 +1476,15 @@ class MbltWorker(WorkerBase):
             units = 1
         else:
             units = 0
-        return 2 * units if units else 1
+        return 2 * units * len(self._vision_models()) if units else 1
+
+    def _visual_tower(self) -> object:
+        return getattr(getattr(self.model, "model", None), "visual", None)
+
+    def _vision_models(self) -> list:
+        """The loaded vision MXQ models: one per card when one engine drives several cards, else one."""
+        models = getattr(getattr(self._visual_tower(), "npu_backend", None), "mxq_models", None)
+        return list(models) if models else [None]
 
     def _configure_vision_encoder_calls(self) -> None:
         """Set up concurrent image encoder calls for the loaded model; with one call, images stay on this thread."""
@@ -1488,6 +1500,17 @@ class MbltWorker(WorkerBase):
         ) or threads * (_VISION_BATCH_MAX_PIXEL_BYTES // (1024 * 1024))
         if threads == 1 and images_per_call == 0:
             return
+        model_count = len(self._vision_models())
+        if model_count > 1:
+            if callable(getattr(self._visual_tower(), "use_mxq_model", None)):
+                self._vision_model_lease = VisionModelLease(model_count)
+                logger.info("[mblt-init] image encoder: calls spread over %d vision models", model_count)
+            else:
+                logger.warning(
+                    "[mblt-init] %d vision models are loaded, but this transformers-mblt has no use_mxq_model(); "
+                    "images are encoded on the first card only. Upgrade transformers-mblt.",
+                    model_count,
+                )
         self._vision_call_pool = VisionEncoderCallPool(threads)
         self._vision_images_per_call = images_per_call
         self._vision_pending_pixel_bytes = pending_pixel_mib * 1024 * 1024
@@ -1627,28 +1650,50 @@ class MbltWorker(WorkerBase):
         """Encode images in calls that overlap on the encoder call pool; ``record`` runs on this thread only.
 
         A dynamic vision MXQ takes one image per blocking infer, and a large image fills a call's patch limit on
-        its own, so overlapping calls is the only way to run several images at once. The first call of each grid
-        runs here before calls of that grid overlap. Calls wait while the pixels of calls not yet collected would
-        exceed the pending-pixel budget.
+        its own, so overlapping calls is the only way to run several images at once. The first call of each grid on
+        each vision model runs here before calls of that grid overlap. Overlapped calls each take the least busy
+        vision model, so with one model per card the images of a step run on every card at once. Calls wait while
+        the pixels of calls not yet collected would exceed the pending-pixel budget.
         """
+        lease = self._vision_model_lease
+        model_count = lease.count if lease is not None else 1
         overlapped: list[tuple[list[MultiModalFeatureSpec], int]] = []
         for call, pixel_bytes, grids in self._pack_vision_calls(
             "image", features, self._vision_images_per_concurrent_call()
         ):
-            if grids <= self._vision_warmed_grids:
+            cold = [
+                index
+                for index in range(model_count)
+                if any((index, grid) not in self._vision_warmed for grid in grids)
+            ]
+            if not cold:
                 overlapped.append((call, pixel_bytes))
                 continue
-            record(call, self._run_vision_encoder("image", call))
-            self._vision_warmed_grids = self._vision_warmed_grids | grids
+            record(call, self._run_image_encoder_on(cold[0], call))
+            self._vision_warmed = self._vision_warmed | {(cold[0], grid) for grid in grids}
         results = self._vision_call_pool.encode_in_input_order(
             overlapped,
-            lambda entry: self._run_vision_encoder("image", entry[0]),
+            lambda entry: self._run_image_encoder_on(None, entry[0]),
             lambda entry: entry[1],
             self._vision_pending_pixel_bytes,
         )
         with closing(results):
             for (call, _), items in zip(overlapped, results):
                 record(call, items)
+
+    def _run_image_encoder_on(
+        self, index: Optional[int], call: Sequence[MultiModalFeatureSpec]
+    ) -> list[EncodedVisionItem]:
+        """Encode ``call`` on vision model ``index``, or on the least busy one for ``None``."""
+        lease = self._vision_model_lease
+        if lease is None:
+            return self._run_vision_encoder("image", call)
+        visual = self._visual_tower()
+        if index is not None:
+            with visual.use_mxq_model(index):
+                return self._run_vision_encoder("image", call)
+        with lease.acquire() as leased, visual.use_mxq_model(leased):
+            return self._run_vision_encoder("image", call)
 
     def _encode_vision_items(
         self,
@@ -3650,6 +3695,10 @@ class MbltWorker(WorkerBase):
 
         hf_config = getattr(self.model_config, "hf_config", None)
         model_kwargs = _normalize_model_kwargs_for_hf_config(model_kwargs, hf_config)
+        # One engine given several cards (a dev_no list, no data parallel): one model per card, see
+        # single_engine_card_count.
+        for key, value in single_engine_card_batch_kwargs(self.vllm_config).items():
+            model_kwargs.setdefault(key, value)
         if "dtype" not in model_kwargs and "torch_dtype" not in model_kwargs and not _is_qwen3_5_hf_config(hf_config):
             # transformers 5 loads in the config's dtype (bfloat16 for most releases) where transformers 4 loaded
             # float32. The host-side weights (embeddings, vision projections) of some releases are stored in

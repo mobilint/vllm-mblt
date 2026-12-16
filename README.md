@@ -394,13 +394,36 @@ the fewest requests, so concurrent requests spread over every loaded instance in
 instance's `K` rows before the next one gets any. The one exception is a free slot still holding a prefix snapshot
 of the request, which it takes on any instance (see [Cache Behavior](#cache-behavior)).
 
+Without a batch size, a `dev_no` list takes the release's compiled batch per card. On a Batch16 release,
+`'{"dev_no": [1, 2, 3]}'` loads one model on each of the three cards and lets the scheduler run 48 sequences; a
+vision-language model also loads one vision model per card, and concurrent image encoder calls take the least busy
+one, so the images of a step are encoded on every card at once (see [Vision Encoder Threads](#vision-encoder-threads)).
+An explicit `max_batch_size` / `text_max_batch_size` / `vision_max_batch_size` keeps its meaning as the total across
+cards. Spreading vision calls needs transformers-mblt with `use_mxq_model()`; an older one encodes on the first card
+and logs a warning.
+
+```bash
+vllm serve mobilint/Qwen3-VL-4B-Instruct-Batch16 \
+  --trust-remote-code \
+  --model-loader-extra-config '{"dev_no": [1, 2, 3], "encoder_images_per_step": 3}' \
+  --mm-processor-kwargs '{"max_pixels": 230400}'
+```
+
 For explicit core or cluster placement across multiple cards, use canonical device-qualified target strings such
 as `"0:0:0"` / `"1:0:0"` for `target_cores` or `"0:0"` / `"1:0"` for `target_clusters`.
 
-A `dev_no` list still runs every card from one engine: each step waits for the slowest card, and the host work for
-all rows runs between NPU calls. To scale throughput with the number of cards, run one engine per card instead,
-with [Data Parallel](#data-parallel) or one `vllm serve` process per card (see
-[Host CPU Threads](#host-cpu-threads)).
+A `dev_no` list still runs every card from one engine: each step waits for the slowest card, image encoding stalls
+decoding on every card, and the host work for all rows runs between NPU calls. To scale throughput with the number of
+cards, run one engine per card instead, with [Data Parallel](#data-parallel) or one `vllm serve` process per card
+(see [Host CPU Threads](#host-cpu-threads)). One engine trades some throughput for host memory:
+
+| Qwen3-VL-4B-Instruct-Batch16, three cards, 40 concurrent image requests | Host memory (PSS) | Time for 40 requests | TTFT p50 / p90 |
+|---|---|---|---|
+| `--data-parallel-size 3` | 7.4 GB | 10.1 s | 5.1 / 6.9 s |
+| one engine, `{"dev_no": [1, 2, 3], "encoder_images_per_step": 3}` | 5.5 GB | 11.4 s | 5.9 / 7.9 s |
+
+The answers were identical in both setups (`max_pixels` 230400, greedy decoding; host memory includes a video
+pipeline running beside vLLM).
 
 ### Data Parallel
 
@@ -476,10 +499,11 @@ before choosing a value.
 ### Vision Encoder Threads
 
 A dynamic Qwen3-VL vision MXQ encodes one image per infer, and the infer blocks its host thread. The worker therefore
-runs image encoder calls on a thread pool, two calls per independent unit of the vision core mode, so the host
-prepares the next call while a unit runs. Video calls stay on the worker thread.
+runs image encoder calls on a thread pool, two calls per independent unit of the vision core mode on each loaded
+vision model (one per card when one engine drives a `dev_no` list), so the host prepares the next call while a unit
+runs. Video calls stay on the worker thread.
 
-| `vision_core_mode` | Independent units | Default threads |
+| `vision_core_mode` | Independent units | Default threads (per card) |
 |---|---|---|
 | `single` | each target core (8 on a full card) | 16 |
 | `global4` | each target cluster (2 on a full card) | 4 |
@@ -491,6 +515,11 @@ prepares the next call while a unit runs. Video calls stay on the worker thread.
 | `vision_encoder_threads` / `VLLM_MBLT_ENCODER_THREADS` | per core mode | Most image encoder calls running at once. `1` restores the synchronous path. |
 | `vision_encoder_images_per_call` / `VLLM_MBLT_ENCODER_IMAGES_PER_CALL` | `0` | Images per call. `0` picks 4 for a `multi` vision MXQ (which needs `"vision_core_mode": "multi"`) and 1 otherwise. |
 | `vision_encoder_pending_pixel_mib` / `VLLM_MBLT_ENCODER_PENDING_PIXEL_MIB` | threads × 64 | Float32 pixel bytes of calls submitted but not yet collected. Further calls wait; a larger single call runs alone. |
+
+The core mode a vision MXQ can run in is fixed when it is compiled (`inferenceScheme`); a release built only for
+`global8` runs one image per card at a time, and more units per card need a `global4` or `single` build. With
+several vision models, the first call of each image grid runs once on every model on the worker thread before that
+grid's calls overlap.
 
 The environment variable wins over the loader key. The pixel budget does not bound completed encoder outputs, SDK or
 NPU memory, or queued requests; use `--max-num-queued-reqs` for request admission. On one ARIES card with 40 requests
@@ -510,6 +539,7 @@ time stays the same.
 | Setting (`--model-loader-extra-config` key / environment variable) | Default | Effect |
 |---|---|---|
 | `encoder_input_tokens_per_step` / `VLLM_MBLT_ENCODER_INPUT_TOKENS_PER_STEP` | vLLM default (`max_num_batched_tokens`) | Most multimodal encoder input tokens admitted per scheduler step. vLLM raises it to the largest single item, so `1` admits one image per step. |
+| `encoder_images_per_step` / `VLLM_MBLT_ENCODER_IMAGES_PER_STEP` | unset | The same budget in images: `max_pixels` from `--mm-processor-kwargs` over the pixels of one merged patch, times this count. One engine driving N cards encodes N images at once, so `N` admits one image per card per step. Ignored without `max_pixels`; a token budget wins. |
 
 The environment variable wins over the loader key. Measured on one ARIES card with Qwen3-VL-4B-Instruct-Batch16,
 16 image-plus-question requests sent at once (vLLM 0.32, vllm-mblt 0.10.1, mobilint-qb-runtime 1.6.0):

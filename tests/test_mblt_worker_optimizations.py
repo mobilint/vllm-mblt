@@ -1,4 +1,6 @@
+import contextlib
 import threading
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -26,7 +28,7 @@ from vllm_mblt.mblt_worker import (
 )
 from vllm_mblt.request_cache import RequestCacheSlots
 from vllm_mblt.runtime_cache import MbltRuntimeCacheManager, RuntimeCacheRequest
-from vllm_mblt.vision_threads import VisionEncoderCallPool
+from vllm_mblt.vision_threads import VisionEncoderCallPool, VisionModelLease
 
 from .kv_slot_fakes import FakeForwardModel, FakeKVSlotModel, attach_request_caches, make_snapshot_cache
 
@@ -3441,6 +3443,87 @@ class TestMbltWorkerOptimizations:
         static = self._make_dynamic_vision_worker("single", cores=8)
         static.model.config.dynamic_vision = False
         assert static._default_vision_encoder_threads() == 1
+
+    def test_default_image_encoder_calls_scale_with_the_vision_models(self) -> None:
+        worker = self._make_dynamic_vision_worker("global8", clusters=2)
+        worker.model.model.visual.npu_backend.mxq_models = [object(), object(), object()]
+        assert worker._default_vision_encoder_threads() == 6
+
+    def _make_multi_card_vision_worker(self, cards: int) -> tuple[MbltWorker, list[tuple[str, int]]]:
+        """A worker with one vision model per card; each encoder call records (thread name, model index)."""
+        worker, _calls = self._make_qwen3_vl_encoder_worker()
+        selected = threading.local()
+        used: list[tuple[str, int]] = []
+
+        @contextlib.contextmanager
+        def use_mxq_model(index: int):
+            previous = getattr(selected, "index", 0)
+            selected.index = index
+            try:
+                yield index
+            finally:
+                selected.index = previous
+
+        backend = SimpleNamespace(core_mode="global8", mxq_models=[object() for _ in range(cards)])
+        global8 = SimpleNamespace(get_core_mode=lambda: "CoreMode.Global8")
+        worker.model.model = SimpleNamespace(
+            visual=SimpleNamespace(npu_backend=backend, use_mxq_model=use_mxq_model, get_mxq_model=lambda: global8)
+        )
+        encode = worker.model.get_image_features
+        lock = threading.Lock()
+
+        def record(**kwargs):
+            with lock:
+                used.append((threading.current_thread().name, getattr(selected, "index", 0)))
+            time.sleep(0.01)
+            return encode(**kwargs)
+
+        worker.model.get_image_features = record
+        worker._vision_call_pool = VisionEncoderCallPool(2 * cards)
+        worker._vision_model_lease = VisionModelLease(cards)
+        return worker, used
+
+    def test_concurrent_image_calls_spread_over_the_vision_models(self) -> None:
+        worker, used = self._make_multi_card_vision_worker(3)
+        try:
+            features = [self._make_image_feature(float(value), f"image-{value}") for value in range(9)]
+            encoded = worker._encode_vision_items([features])
+
+            # The grid's first call runs once on each card's model on the worker thread, then calls overlap.
+            assert used[:3] == [(threading.current_thread().name, index) for index in range(3)]
+            overlapped = used[3:]
+            assert len(overlapped) == 6
+            assert all(name.startswith("mblt-encoder") for name, _ in overlapped)
+            assert {index for _, index in overlapped} == {0, 1, 2}
+            for value, feature in enumerate(features):
+                torch.testing.assert_close(encoded[id(feature)].embeds, torch.full((2, 4), float(value)))
+
+            used.clear()
+            worker._encode_vision_items([[self._make_image_feature(float(value)) for value in range(10, 13)]])
+            assert len(used) == 3 and all(name.startswith("mblt-encoder") for name, _ in used)
+        finally:
+            worker._vision_call_pool.shutdown()
+
+    def test_vision_models_are_spread_only_with_use_mxq_model(self, monkeypatch) -> None:
+        for name in ("THREADS", "IMAGES_PER_CALL", "PENDING_PIXEL_MIB"):
+            monkeypatch.delenv(f"VLLM_MBLT_ENCODER_{name}", raising=False)
+        worker = self._make_dynamic_vision_worker("global8", clusters=2)
+        worker.model.model.visual.npu_backend.mxq_models = [object(), object()]
+        worker._configure_vision_encoder_calls()
+        try:
+            assert worker._vision_call_pool.worker_count == 4
+            assert worker._vision_model_lease is None
+        finally:
+            worker._vision_call_pool.shutdown()
+
+        worker = self._make_dynamic_vision_worker("global8", clusters=2)
+        worker.model.model.visual.npu_backend.mxq_models = [object(), object()]
+        worker.model.model.visual.use_mxq_model = lambda index: contextlib.nullcontext(index)
+        worker._configure_vision_encoder_calls()
+        try:
+            assert worker._vision_model_lease is not None and worker._vision_model_lease.count == 2
+        finally:
+            worker._vision_call_pool.shutdown()
 
     def test_configured_image_encoder_calls_override_the_core_mode_default(self, monkeypatch) -> None:
         for name in ("THREADS", "IMAGES_PER_CALL", "PENDING_PIXEL_MIB"):

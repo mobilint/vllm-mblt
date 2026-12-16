@@ -3,7 +3,7 @@ from threading import Event, Lock
 
 import pytest
 
-from vllm_mblt.vision_threads import VisionEncoderCallPool
+from vllm_mblt.vision_threads import VisionEncoderCallPool, VisionModelLease
 
 MIB = 1024 * 1024
 
@@ -112,3 +112,15 @@ def test_invalid_arguments_are_rejected_before_any_call():
         VisionEncoderCallPool(0)
     with pytest.raises(ValueError):
         VisionEncoderCallPool(2).encode_in_input_order([0], lambda value: value, lambda _: MIB, 0)
+
+
+def test_model_lease_hands_out_the_least_busy_model_and_takes_it_back():
+    lease = VisionModelLease(3)
+    with lease.acquire() as first, lease.acquire() as second, lease.acquire() as third:
+        assert sorted((first, second, third)) == [0, 1, 2]
+        with lease.acquire() as fourth:
+            assert fourth in (0, 1, 2)
+    with lease.acquire() as again:
+        assert again == 0
+    with pytest.raises(ValueError):
+        VisionModelLease(0)

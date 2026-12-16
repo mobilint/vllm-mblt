@@ -13,6 +13,7 @@ from vllm.platforms import Platform, PlatformEnum
 from vllm_mblt.data_parallel import (
     QBRUNTIME_VISIBLE_DEVICES_ENV,
     collect_placement_kwargs,
+    data_parallel_layout,
     export_card_list_for_ranks,
     record_data_parallel_layout,
 )
@@ -90,6 +91,8 @@ def _get_hf_config(vllm_config: "VllmConfig") -> object:
 
 ENCODER_INPUT_TOKENS_PER_STEP_ENV = "VLLM_MBLT_ENCODER_INPUT_TOKENS_PER_STEP"
 ENCODER_INPUT_TOKENS_PER_STEP_KEY = "encoder_input_tokens_per_step"
+ENCODER_IMAGES_PER_STEP_ENV = "VLLM_MBLT_ENCODER_IMAGES_PER_STEP"
+ENCODER_IMAGES_PER_STEP_KEY = "encoder_images_per_step"
 
 
 def resolve_encoder_input_tokens_per_step(vllm_config: "VllmConfig") -> int | None:
@@ -97,7 +100,13 @@ def resolve_encoder_input_tokens_per_step(vllm_config: "VllmConfig") -> int | No
 
     Read from ``VLLM_MBLT_ENCODER_INPUT_TOKENS_PER_STEP``, else from the ``encoder_input_tokens_per_step`` loader
     key. vLLM raises the budget to the largest single item, so ``1`` admits one image per step.
+
+    ``encoder_images_per_step`` (or ``VLLM_MBLT_ENCODER_IMAGES_PER_STEP``) names the budget in images instead:
+    one engine that drives N cards encodes up to N images at once, so ``N`` keeps the first answers streaming
+    without leaving cards idle. It needs ``--mm-processor-kwargs`` with ``max_pixels``, which bounds the tokens of
+    an image; a token budget, when also given, wins.
     """
+    images = _encoder_images_per_step_budget(vllm_config)
     value: object = os.environ.get(ENCODER_INPUT_TOKENS_PER_STEP_ENV)
     source = ENCODER_INPUT_TOKENS_PER_STEP_ENV
     if value in (None, ""):
@@ -105,11 +114,52 @@ def resolve_encoder_input_tokens_per_step(vllm_config: "VllmConfig") -> int | No
         value = extra_config.get(ENCODER_INPUT_TOKENS_PER_STEP_KEY)
         source = ENCODER_INPUT_TOKENS_PER_STEP_KEY
     if value in (None, ""):
-        return None
+        return images
     resolved = _coerce_positive_int(value)
     if resolved is None:
         logger.warning("Ignoring %s=%r: expected a positive integer.", source, value)
     return resolved
+
+
+def _encoder_images_per_step_budget(vllm_config: "VllmConfig") -> int | None:
+    """The token budget for ``encoder_images_per_step`` images, or ``None`` when it is not set or cannot be sized."""
+    value: object = os.environ.get(ENCODER_IMAGES_PER_STEP_ENV)
+    source = ENCODER_IMAGES_PER_STEP_ENV
+    if value in (None, ""):
+        value = (_get_model_loader_extra_config(vllm_config) or {}).get(ENCODER_IMAGES_PER_STEP_KEY)
+        source = ENCODER_IMAGES_PER_STEP_KEY
+    if value in (None, ""):
+        return None
+    images = _coerce_positive_int(value)
+    if images is None:
+        logger.warning("Ignoring %s=%r: expected a positive integer.", source, value)
+        return None
+    tokens = _max_image_tokens(vllm_config)
+    if tokens is None:
+        logger.warning(
+            "Ignoring %s=%r: the tokens of an image are unknown; pass --mm-processor-kwargs with max_pixels "
+            "or use encoder_input_tokens_per_step.",
+            source,
+            value,
+        )
+        return None
+    # Images of up to ``tokens`` each: ``images`` fit, one more does not.
+    return images * tokens
+
+
+def _max_image_tokens(vllm_config: "VllmConfig") -> int | None:
+    """Most visual tokens one image can have: ``max_pixels`` over the pixels of one merged patch."""
+    model_config = getattr(vllm_config, "model_config", None)
+    kwargs = getattr(getattr(model_config, "multimodal_config", None), "mm_processor_kwargs", None)
+    if not kwargs:
+        kwargs = getattr(model_config, "mm_processor_kwargs", None)
+    max_pixels = _coerce_positive_int((kwargs or {}).get("max_pixels"))
+    vision_config = getattr(_get_hf_config(vllm_config), "vision_config", None)
+    patch = _coerce_positive_int(_get_config_field_value(vision_config, "patch_size"))
+    merge = _coerce_positive_int(_get_config_field_value(vision_config, "spatial_merge_size")) or 1
+    if max_pixels is None or patch is None:
+        return None
+    return max(1, max_pixels // (patch * merge) ** 2)
 
 
 def _to_config_dict(config: object) -> dict | None:
@@ -408,7 +458,7 @@ def resolve_model_max_batch_size(
             prefer_text_core_mode=True,
         )
         if resolved_text_max_batch_size is not None:
-            return resolved_text_max_batch_size
+            return resolved_text_max_batch_size * single_engine_card_count(vllm_config)
 
     # An EAGLE-3 or DFlash release sizes its base (target), draft and FC MXQs separately; the base MXQ holds the
     # sequences.
@@ -418,12 +468,54 @@ def resolve_model_max_batch_size(
         "max_batch_size",
         "npu_max_batch_size",
     )
-    return _resolve_model_config_positive_int(
+    resolved = _resolve_model_config_positive_int(
         vllm_config,
         raw_max_batch_size,
         field_name="max_batch_size",
         prefer_text_core_mode=prefer_text_runtime,
     )
+    return None if resolved is None else resolved * single_engine_card_count(vllm_config)
+
+
+def single_engine_card_count(vllm_config: "VllmConfig") -> int:
+    """The cards one engine spreads its batch over: the ``dev_no`` list when no data parallel and no batch size is set.
+
+    A ``dev_no`` list without ``--data-parallel-size`` used to load one model on the first card unless the loader
+    config also gave the total ``max_batch_size``. Now the compiled batch of the release is taken per card: one
+    engine loads one model per listed card and the scheduler runs the sum of their batches. An explicit
+    ``max_batch_size`` / ``text_max_batch_size`` keeps its meaning (the total across cards), and data parallel gives
+    each engine its own card instead.
+    """
+    extra_config = _get_model_loader_extra_config(vllm_config) or {}
+    if any(extra_config.get(key) is not None for key in ("max_batch_size", "text_max_batch_size")):
+        return 1
+    if data_parallel_layout(vllm_config)[0] > 1:
+        return 1
+    for key in ("text_dev_no", "dev_no"):
+        cards = extra_config.get(key)
+        if isinstance(cards, (list, tuple)):
+            return max(1, len(cards))
+    return 1
+
+
+def single_engine_card_batch_kwargs(vllm_config: "VllmConfig") -> dict[str, int]:
+    """Model kwargs that load one model per card for :func:`single_engine_card_count` cards, or ``{}``.
+
+    The decoder gets the total batch the scheduler runs. A vision-language model also gets one vision model per
+    card (the vision MXQ encodes one image per infer), unless the loader config sets ``vision_max_batch_size``.
+    """
+    cards = single_engine_card_count(vllm_config)
+    if cards == 1:
+        return {}
+    total = resolve_model_max_batch_size(vllm_config)
+    if total is None:
+        return {}
+    if not _prefer_text_runtime(vllm_config):
+        return {"max_batch_size": total}
+    kwargs = {"text_max_batch_size": total}
+    if (_get_model_loader_extra_config(vllm_config) or {}).get("vision_max_batch_size") is None:
+        kwargs["vision_max_batch_size"] = cards
+    return kwargs
 
 
 def resolve_static_image_position(vllm_config: "VllmConfig") -> tuple[int, int]:
