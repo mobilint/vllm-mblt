@@ -21,8 +21,12 @@ def _vlm_config(extra: dict, *, data_parallel_size: int = 1, max_pixels: int | N
     )
     mm_kwargs = {"max_pixels": max_pixels} if max_pixels is not None else {}
     return SimpleNamespace(
-        parallel_config=SimpleNamespace(data_parallel_size=data_parallel_size, data_parallel_size_local=data_parallel_size),
-        model_config=SimpleNamespace(hf_config=hf_config, multimodal_config=SimpleNamespace(mm_processor_kwargs=mm_kwargs)),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=data_parallel_size, data_parallel_size_local=data_parallel_size
+        ),
+        model_config=SimpleNamespace(
+            hf_config=hf_config, multimodal_config=SimpleNamespace(mm_processor_kwargs=mm_kwargs)
+        ),
         load_config=SimpleNamespace(model_loader_extra_config=extra),
     )
 
