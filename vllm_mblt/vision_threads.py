@@ -3,11 +3,14 @@
 A dynamic Qwen3-VL vision MXQ encodes one image per infer, and the SDK infer blocks its thread until the NPU is
 done. Core modes that split the device into independent units (Single, Global4) can only run several images at
 once when several host threads call infer. The worker keeps encoder-cache and request bookkeeping on its own
-thread; only the model calls run here.
+thread; only the model calls run here. One engine driving several cards has one vision MXQ per card, and
+``VisionModelLease`` spreads the calls over them.
 """
 
+import threading
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from typing import Callable, Iterator, Optional, Sequence, TypeVar
 
 Call = TypeVar("Call")
@@ -80,3 +83,32 @@ class VisionEncoderCallPool:
         if self._executor is not None:
             self._executor.shutdown(wait=True, cancel_futures=True)
             self._executor = None
+
+
+class VisionModelLease:
+    """Hand each concurrent encoder call the least busy of ``count`` vision models.
+
+    One engine that drives several cards loads one vision MXQ per card. A call takes a model for its whole run,
+    so the calls of a step spread over the cards and each card runs at most its share at once.
+    """
+
+    def __init__(self, count: int) -> None:
+        if count < 1:
+            raise ValueError(f"count must be at least 1, got {count}")
+        self._busy = [0] * count
+        self._lock = threading.Lock()
+
+    @property
+    def count(self) -> int:
+        return len(self._busy)
+
+    @contextmanager
+    def acquire(self) -> Iterator[int]:
+        with self._lock:
+            index = min(range(len(self._busy)), key=self._busy.__getitem__)
+            self._busy[index] += 1
+        try:
+            yield index
+        finally:
+            with self._lock:
+                self._busy[index] -= 1
