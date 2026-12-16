@@ -58,6 +58,20 @@ def test_an_explicit_vision_batch_size_is_kept() -> None:
     assert single_engine_card_batch_kwargs(config) == {"text_max_batch_size": 48}
 
 
+@pytest.mark.parametrize("source", ["model_kwargs", "hf_overrides"])
+def test_a_batch_size_from_model_kwargs_or_hf_overrides_is_the_total(source: str) -> None:
+    config = _vlm_config({"dev_no": [0, 1, 2]})
+    setattr(config.model_config, source, {"text_max_batch_size": 16, "vision_max_batch_size": 1})
+    assert single_engine_card_count(config) == 1
+    assert single_engine_card_batch_kwargs(config) == {}
+
+
+def test_a_dev_no_list_from_hf_overrides_counts() -> None:
+    config = _vlm_config({})
+    config.model_config.hf_overrides = {"dev_no": [0, 1]}
+    assert single_engine_card_count(config) == 2
+
+
 def test_data_parallel_gives_each_engine_one_card() -> None:
     config = _vlm_config({"dev_no": [1, 2, 3]}, data_parallel_size=3)
     assert single_engine_card_count(config) == 1

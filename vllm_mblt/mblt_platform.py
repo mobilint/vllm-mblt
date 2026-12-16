@@ -493,12 +493,30 @@ def single_engine_card_count(vllm_config: "VllmConfig") -> int:
     hf_config = _get_hf_config(vllm_config)
     if _round_model_label(hf_config) or _is_mixture_of_experts_hf_config(hf_config):
         return 1
-    extra_config = _get_model_loader_extra_config(vllm_config) or {}
+    extra_config = _model_kwargs_sources(vllm_config)
     if any(extra_config.get(key) is not None for key in ("max_batch_size", "text_max_batch_size")):
         return 1
     if data_parallel_layout(vllm_config)[0] > 1:
         return 1
     return _role_card_count(extra_config, "text_dev_no")
+
+
+def _model_kwargs_sources(vllm_config: "VllmConfig") -> dict:
+    """The loader config, model kwargs and HF overrides merged in the order ``MbltWorker.load_model`` merges them.
+
+    A later source wins, so a ``max_batch_size`` or ``dev_no`` given through ``hf_overrides`` counts the same here as
+    in the kwargs the model is loaded with.
+    """
+    merged: dict = {}
+    model_config = getattr(vllm_config, "model_config", None)
+    for root in (
+        _get_model_loader_extra_config(vllm_config),
+        _coerce_config_dict(getattr(model_config, "model_kwargs", None)),
+        _coerce_config_dict(getattr(model_config, "hf_overrides", None)),
+    ):
+        if root:
+            merged.update(root)
+    return merged
 
 
 def _role_card_count(extra_config: dict, role_key: str) -> int:
@@ -527,7 +545,7 @@ def single_engine_card_batch_kwargs(vllm_config: "VllmConfig") -> dict[str, int]
     if not _prefer_text_runtime(vllm_config):
         return {"max_batch_size": total}
     kwargs = {"text_max_batch_size": total}
-    extra_config = _get_model_loader_extra_config(vllm_config) or {}
+    extra_config = _model_kwargs_sources(vllm_config)
     vision_cards = _role_card_count(extra_config, "vision_dev_no")
     if extra_config.get("vision_max_batch_size") is None and vision_cards > 1:
         kwargs["vision_max_batch_size"] = vision_cards
