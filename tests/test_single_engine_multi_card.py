@@ -78,6 +78,16 @@ def test_a_scalar_text_dev_no_overrides_the_shared_list() -> None:
     assert single_engine_card_count(_vlm_config({"dev_no": 0, "text_dev_no": [0, 1]})) == 2
 
 
+def test_vision_models_follow_the_vision_placement() -> None:
+    assert single_engine_card_batch_kwargs(_vlm_config({"dev_no": [0, 1, 2], "vision_dev_no": 0})) == {
+        "text_max_batch_size": 48
+    }
+    assert single_engine_card_batch_kwargs(_vlm_config({"dev_no": [0, 1, 2], "vision_dev_no": [1, 2]})) == {
+        "text_max_batch_size": 48,
+        "vision_max_batch_size": 2,
+    }
+
+
 @pytest.mark.parametrize(
     "model_type", ["mobilint-qwen3-eagle3", "mobilint-qwen3_5-dflash", "mobilint-qwen3_moe"]
 )

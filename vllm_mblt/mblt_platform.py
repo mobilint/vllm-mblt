@@ -498,7 +498,12 @@ def single_engine_card_count(vllm_config: "VllmConfig") -> int:
         return 1
     if data_parallel_layout(vllm_config)[0] > 1:
         return 1
-    for key in ("text_dev_no", "dev_no"):
+    return _role_card_count(extra_config, "text_dev_no")
+
+
+def _role_card_count(extra_config: dict, role_key: str) -> int:
+    """Cards a role loads on: its own ``*_dev_no`` when set (one card for a scalar), else the shared ``dev_no``."""
+    for key in (role_key, "dev_no"):
         cards = extra_config.get(key)
         if cards is None:
             continue
@@ -510,7 +515,8 @@ def single_engine_card_batch_kwargs(vllm_config: "VllmConfig") -> dict[str, int]
     """Model kwargs that load one model per card for :func:`single_engine_card_count` cards, or ``{}``.
 
     The decoder gets the total batch the scheduler runs. A vision-language model also gets one vision model per
-    card (the vision MXQ encodes one image per infer), unless the loader config sets ``vision_max_batch_size``.
+    card its vision role loads on (the vision MXQ encodes one image per infer), unless the loader config sets
+    ``vision_max_batch_size``; a ``vision_dev_no`` of one card keeps one vision model.
     """
     cards = single_engine_card_count(vllm_config)
     if cards == 1:
@@ -521,8 +527,10 @@ def single_engine_card_batch_kwargs(vllm_config: "VllmConfig") -> dict[str, int]
     if not _prefer_text_runtime(vllm_config):
         return {"max_batch_size": total}
     kwargs = {"text_max_batch_size": total}
-    if (_get_model_loader_extra_config(vllm_config) or {}).get("vision_max_batch_size") is None:
-        kwargs["vision_max_batch_size"] = cards
+    extra_config = _get_model_loader_extra_config(vllm_config) or {}
+    vision_cards = _role_card_count(extra_config, "vision_dev_no")
+    if extra_config.get("vision_max_batch_size") is None and vision_cards > 1:
+        kwargs["vision_max_batch_size"] = vision_cards
     return kwargs
 
 
