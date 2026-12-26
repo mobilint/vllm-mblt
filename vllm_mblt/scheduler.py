@@ -28,7 +28,13 @@ class MbltScheduler(Scheduler):
         # vLLM only shortens the range in front of an encoder input it cannot schedule. A running request keeps
         # the cut: its images were encoded when it arrived. A request not yet running would have all its images
         # encoded now, so it waits for a step with budget instead; no tokens stops admission there, as vLLM does
-        # when the KV cache is full.
-        if request.status != RequestStatus.RUNNING and scheduled[1] < num_new_tokens:
+        # when the KV cache is full. With the step's budget still untouched, the request would not fit any later
+        # step either (vLLM sizes the budget for the largest single item, not for all of a request's images), so
+        # it keeps the cut and goes over the budget rather than waiting forever and blocking the queue.
+        if (
+            request.status != RequestStatus.RUNNING
+            and scheduled[1] < num_new_tokens
+            and encoder_compute_budget < self.max_num_encoder_input_tokens
+        ):
             return [], 0, encoder_compute_budget, [], []
         return scheduled

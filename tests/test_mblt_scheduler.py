@@ -13,10 +13,11 @@ def vllm_result(monkeypatch):
     holder = {}
     monkeypatch.setattr(Scheduler, "_try_schedule_encoder_inputs", lambda self, *args: holder["result"])
 
-    def run(status, num_new_tokens, result):
+    def run(status, num_new_tokens, result, budget=900):
         holder["result"] = result
         scheduler = object.__new__(MbltScheduler)
-        return scheduler._try_schedule_encoder_inputs(SimpleNamespace(status=status), 0, num_new_tokens, 900)
+        scheduler.max_num_encoder_input_tokens = 1000
+        return scheduler._try_schedule_encoder_inputs(SimpleNamespace(status=status), 0, num_new_tokens, budget)
 
     return run
 
@@ -43,3 +44,9 @@ def test_waiting_request_with_all_images_scheduled_is_admitted(vllm_result) -> N
 def test_running_request_keeps_vllm_cut(vllm_result) -> None:
     result = ([], 47, 900, [], [])
     assert vllm_result(RequestStatus.RUNNING, 332, result) == result
+
+
+def test_request_over_a_fresh_budget_keeps_vllm_cut(vllm_result) -> None:
+    # Two images exceed even an untouched budget; waiting would block the queue forever.
+    result = ([0], 300, 700, [], [])
+    assert vllm_result(RequestStatus.WAITING, 600, result, budget=1000) == result
