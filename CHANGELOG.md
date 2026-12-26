@@ -19,11 +19,8 @@
   (`vllm_mblt.scheduler.MbltScheduler`, installed unless `--scheduler-cls` is given). When the budget was spent,
   vLLM still admitted waiting requests with the text tokens before their first image, and the worker, which encodes
   every image of a request when it arrives, encoded those images in the same step. A burst of image requests with a
-  system prompt was therefore encoded as a whole in one step and `encoder_images_per_step` /
-  `encoder_input_tokens_per_step` had no effect: with 48 concurrent Qwen3-VL-4B-Instruct-Batch16 requests on three
-  `aries-rc` cards (640x360, `encoder_images_per_step: 3`) one answer started at 0.5 s, then every stream stalled
-  for 2.8-3.2 s while 47 images were encoded. Requests now start at a steady rate from 0.5 s and the longest stall
-  of a running stream is under 1 s; outputs are unchanged.
+  system prompt was therefore encoded at once, stalling every running stream, and `encoder_images_per_step` /
+  `encoder_input_tokens_per_step` had no effect. Outputs are unchanged.
 
 ### Changed
 
