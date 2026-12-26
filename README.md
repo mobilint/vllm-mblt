@@ -405,7 +405,7 @@ and logs a warning.
 ```bash
 vllm serve mobilint/Qwen3-VL-4B-Instruct-Batch16 \
   --trust-remote-code \
-  --model-loader-extra-config '{"dev_no": [1, 2, 3], "encoder_images_per_step": 3}' \
+  --model-loader-extra-config '{"dev_no": [1, 2, 3], "encoder_images_per_step": 6}' \
   --mm-processor-kwargs '{"max_pixels": 230400}'
 ```
 
@@ -539,7 +539,7 @@ time stays the same.
 | Setting (`--model-loader-extra-config` key / environment variable) | Default | Effect |
 |---|---|---|
 | `encoder_input_tokens_per_step` / `VLLM_MBLT_ENCODER_INPUT_TOKENS_PER_STEP` | vLLM default (`max_num_batched_tokens`) | Most multimodal encoder input tokens admitted per scheduler step. vLLM raises it to the largest single item, so `1` admits one image per step. |
-| `encoder_images_per_step` / `VLLM_MBLT_ENCODER_IMAGES_PER_STEP` | unset | The same budget in images: `max_pixels` from `--mm-processor-kwargs` over the pixels of one merged patch, times this count. One engine driving N cards encodes N images at once, so `N` admits one image per card per step. Ignored without `max_pixels`; a token budget wins. |
+| `encoder_images_per_step` / `VLLM_MBLT_ENCODER_IMAGES_PER_STEP` | unset | The same budget in images: `max_pixels` from `--mm-processor-kwargs` over the pixels of one merged patch, times this count. One engine driving N cards encodes N images at once, so `N` admits one image per card per step and `2N` two, which overlaps each card's second encode with the first one's host work. Ignored without `max_pixels`; a token budget wins. |
 
 The environment variable wins over the loader key. Measured on one ARIES card with Qwen3-VL-4B-Instruct-Batch16,
 16 image-plus-question requests sent at once (vLLM 0.32, vllm-mblt 0.10.1, mobilint-qb-runtime 1.6.0):
@@ -551,6 +551,12 @@ The environment variable wins over the loader key. Measured on one ARIES card wi
 
 Throughput and the last request's latency are unchanged: the encoder runs the same infers in the same order. Use it
 when clients stream answers and benefit from the first ones arriving early, such as a multi-camera dashboard.
+
+The worker encodes every image of a request when the request arrives, so the platform installs
+`vllm_mblt.scheduler.MbltScheduler`, which admits a multimodal request only in a step whose budget covers its
+images. vLLM's own scheduler would admit it with the text tokens before the image (a system prompt) and leave the
+image for later, and the worker would then encode it outside the budget. Passing `--scheduler-cls` replaces it.
+A step's encodes run before its decode, so a larger budget starts answers sooner and slows the running ones.
 
 ### Host Random Sampling
 

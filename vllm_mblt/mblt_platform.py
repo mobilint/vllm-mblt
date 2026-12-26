@@ -89,6 +89,7 @@ def _get_hf_config(vllm_config: "VllmConfig") -> object:
     return getattr(model_config, "hf_config", None)
 
 
+MBLT_SCHEDULER_CLS = "vllm_mblt.scheduler.MbltScheduler"
 ENCODER_INPUT_TOKENS_PER_STEP_ENV = "VLLM_MBLT_ENCODER_INPUT_TOKENS_PER_STEP"
 ENCODER_INPUT_TOKENS_PER_STEP_KEY = "encoder_input_tokens_per_step"
 ENCODER_IMAGES_PER_STEP_ENV = "VLLM_MBLT_ENCODER_IMAGES_PER_STEP"
@@ -770,6 +771,10 @@ class MbltPlatform(Platform):
         if getattr(scheduler_config, "async_scheduling", False):
             logger.info("Disabling async scheduling: the MBLT worker samples inside execute_model().")
             scheduler_config.async_scheduling = False
+        # The worker encodes a new request's images when it arrives, so a request is admitted only in a step whose
+        # encoder budget covers them (see vllm_mblt.scheduler). A scheduler the user names is kept.
+        if hasattr(scheduler_config, "scheduler_cls") and scheduler_config.scheduler_cls is None:
+            scheduler_config.scheduler_cls = MBLT_SCHEDULER_CLS
 
         cache_config: CacheConfig = vllm_config.cache_config
         # Keep user-provided value if present. Otherwise, use a smaller block
