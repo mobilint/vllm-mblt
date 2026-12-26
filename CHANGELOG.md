@@ -13,6 +13,18 @@
   before the image, get HTTP 400. Qwen3.5 loads in its config's dtype rather than float32. Needs a transformers-mblt
   release with `transformers_mblt.models.qwen3_5` (after 0.8.0).
 
+### Fixed
+
+- A multimodal request is admitted only in a scheduler step whose encoder budget covers its images
+  (`vllm_mblt.scheduler.MbltScheduler`, installed unless `--scheduler-cls` is given). When the budget was spent,
+  vLLM still admitted waiting requests with the text tokens before their first image, and the worker, which encodes
+  every image of a request when it arrives, encoded those images in the same step. A burst of image requests with a
+  system prompt was therefore encoded as a whole in one step and `encoder_images_per_step` /
+  `encoder_input_tokens_per_step` had no effect: with 48 concurrent Qwen3-VL-4B-Instruct-Batch16 requests on three
+  `aries-rc` cards (640x360, `encoder_images_per_step: 3`) one answer started at 0.5 s, then every stream stalled
+  for 2.8-3.2 s while 47 images were encoded. Requests now start at a steady rate from 0.5 s and the longest stall
+  of a running stream is under 1 s; outputs are unchanged.
+
 ### Changed
 
 - With prefix caching off, model loading no longer times prefill calls for the prefix-cache cost model, which only

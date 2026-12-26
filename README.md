@@ -405,7 +405,7 @@ and logs a warning.
 ```bash
 vllm serve mobilint/Qwen3-VL-4B-Instruct-Batch16 \
   --trust-remote-code \
-  --model-loader-extra-config '{"dev_no": [1, 2, 3], "encoder_images_per_step": 3}' \
+  --model-loader-extra-config '{"dev_no": [1, 2, 3], "encoder_images_per_step": 6}' \
   --mm-processor-kwargs '{"max_pixels": 230400}'
 ```
 
@@ -539,7 +539,7 @@ time stays the same.
 | Setting (`--model-loader-extra-config` key / environment variable) | Default | Effect |
 |---|---|---|
 | `encoder_input_tokens_per_step` / `VLLM_MBLT_ENCODER_INPUT_TOKENS_PER_STEP` | vLLM default (`max_num_batched_tokens`) | Most multimodal encoder input tokens admitted per scheduler step. vLLM raises it to the largest single item, so `1` admits one image per step. |
-| `encoder_images_per_step` / `VLLM_MBLT_ENCODER_IMAGES_PER_STEP` | unset | The same budget in images: `max_pixels` from `--mm-processor-kwargs` over the pixels of one merged patch, times this count. One engine driving N cards encodes N images at once, so `N` admits one image per card per step. Ignored without `max_pixels`; a token budget wins. |
+| `encoder_images_per_step` / `VLLM_MBLT_ENCODER_IMAGES_PER_STEP` | unset | The same budget in images: `max_pixels` from `--mm-processor-kwargs` over the pixels of one merged patch, times this count. One engine driving N cards encodes N images at once, so `N` admits one image per card per step and `2N` two (fastest on three `aries-rc` cards, below). Ignored without `max_pixels`; a token budget wins. |
 
 The environment variable wins over the loader key. Measured on one ARIES card with Qwen3-VL-4B-Instruct-Batch16,
 16 image-plus-question requests sent at once (vLLM 0.32, vllm-mblt 0.10.1, mobilint-qb-runtime 1.6.0):
@@ -551,6 +551,30 @@ The environment variable wins over the loader key. Measured on one ARIES card wi
 
 Throughput and the last request's latency are unchanged: the encoder runs the same infers in the same order. Use it
 when clients stream answers and benefit from the first ones arriving early, such as a multi-camera dashboard.
+
+The worker encodes every image of a request when the request arrives, so the platform installs
+`vllm_mblt.scheduler.MbltScheduler`, which admits a multimodal request only in a step whose budget covers its
+images. vLLM's own scheduler would admit it with the text tokens before the image (a system prompt) and leave the
+image for later, and the worker would then encode it outside the budget. Passing `--scheduler-cls` replaces it.
+
+With one engine on several cards, each step's encodes run before its decode, so the budget trades how fast answers
+start against how fast running answers stream. Measured with 48 concurrent requests on three `aries-rc` cards
+(Qwen3-VL-4B-Instruct-Batch16-aries-rc, Global8 encoder, `max_pixels` 230400, `{"dev_no": [1, 2, 3]}`, vLLM 0.32,
+three rounds each):
+
+| `encoder_images_per_step` | TTFT first / p50 / last | Last answer done | Longest stall of a running answer |
+|---|---|---|---|
+| 3 (vLLM scheduler, before the fix) | 0.5 / 5.6-6.0 / 7.7-8.1 s | 8.3-8.6 s | 2.8-3.2 s |
+| 3 | 0.5 / 4.7-5.1 / 8.2-8.9 s | 8.9-9.6 s | 0.6-0.8 s |
+| 4 | 0.5 / 5.2-5.4 / 8.8-9.3 s | 9.5-10.1 s | 0.7-0.9 s |
+| 5 | 0.5 / 5.0-5.3 / 8.2-8.8 s | 9.0-9.5 s | 0.8-1.0 s |
+| **6** | **0.5 / 4.0-4.2 / 7.1-7.5 s** | **8.0-8.3 s** | 0.8-1.0 s |
+| 7 | 0.5 / 4.6 / 7.8-8.0 s | 8.6-8.8 s | 0.9-1.2 s |
+| 8 | 0.5 / 4.6-4.9 / 7.8-8.3 s | 8.7-9.2 s | 0.9-1.1 s |
+
+Two images per card is the best here: the second encode of a card overlaps the first one's host work on the
+default two encoder threads per card, while a count that is not a multiple of the cards leaves a card doing one
+more encode than the others. All answers were identical.
 
 ### Host Random Sampling
 

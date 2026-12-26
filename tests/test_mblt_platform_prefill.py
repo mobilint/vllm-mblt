@@ -554,6 +554,22 @@ class TestEncoderInputTokensPerStep:
 
         assert config.scheduler_config.max_num_encoder_input_tokens == 512
 
+    def test_platform_installs_mblt_scheduler(self) -> None:
+        config = self._config({})
+        config.scheduler_config.scheduler_cls = None
+
+        MbltPlatform.check_and_update_config(config)
+
+        assert config.scheduler_config.scheduler_cls == "vllm_mblt.scheduler.MbltScheduler"
+
+    def test_platform_keeps_user_scheduler(self) -> None:
+        config = self._config({})
+        config.scheduler_config.scheduler_cls = "my.Scheduler"
+
+        MbltPlatform.check_and_update_config(config)
+
+        assert config.scheduler_config.scheduler_cls == "my.Scheduler"
+
     def test_invalid_value_is_ignored(self, monkeypatch, caplog) -> None:
         monkeypatch.setenv("VLLM_MBLT_ENCODER_INPUT_TOKENS_PER_STEP", "zero")
         config = self._config({"encoder_input_tokens_per_step": "-4"})
