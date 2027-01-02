@@ -214,8 +214,8 @@ Current Mobilint EAGLE-3 notes:
 - Requests sample with `temperature`, `top_k` and `top_p` only. Requests that set logprobs, prompt logprobs,
   penalties, `min_p`, `min_tokens`, `seed`, `logit_bias`, `allowed_token_ids`, `bad_words`, logits processors or
   structured output are refused with HTTP 400. Token prompts only: no prompt embeddings or multimodal data.
-- Greedy output matches transformers-mblt `generate()` in the same environment. JPharmatron-7B-EAGLE3-aries-rb decodes at
-  about 11.9 tokens/s on one Aries.
+- Greedy output matches transformers-mblt `generate()` in the same environment. JPharmatron-7B-EAGLE3-aries-rb decodes
+  at about 11.9 tokens/s on one Aries.
 
 ### 7. Serve a DFlash Model
 
