@@ -276,7 +276,7 @@ def test_load_model_serves_an_eagle3_release_through_the_runner(monkeypatch) -> 
     worker.round_runner = None
     worker.load_config = SimpleNamespace(model_loader_extra_config={})
     worker.model_config = SimpleNamespace(
-        model="mobilint/EAGLE3-JPharmatron-7B",
+        model="mobilint/JPharmatron-7B-EAGLE3-aries-rb",
         hf_config=SimpleNamespace(model_type="mobilint-qwen2-eagle3"),
         model_kwargs={},
         hf_overrides={},

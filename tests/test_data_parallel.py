@@ -132,7 +132,7 @@ class TestPlatform:
             worker.local_rank = 0
             worker.load_config = SimpleNamespace(model_loader_extra_config=extra_config)
             worker.model_config = SimpleNamespace(
-                model="mobilint/EAGLE3-JPharmatron-7B",
+                model="mobilint/JPharmatron-7B-EAGLE3-aries-rb",
                 revision="bs16",
                 hf_config=EAGLE3_CONFIG,
                 model_kwargs={},
