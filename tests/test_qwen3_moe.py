@@ -106,7 +106,7 @@ def _make_loading_worker(max_batch_size: int, max_seq_len: int = 4096) -> MbltWo
     worker.runtime_cache = MbltRuntimeCacheManager(max_batch_size=max_batch_size, block_size=128)
     worker.load_config = SimpleNamespace(model_loader_extra_config={})
     worker.model_config = SimpleNamespace(
-        model="mobilint/Qwen3-30B-A3B",
+        model="mobilint/Qwen3-30B-A3B-aries-rb",
         hf_config=SimpleNamespace(model_type="mobilint-qwen3_moe"),
         model_kwargs={},
         hf_overrides={},
