@@ -57,8 +57,8 @@ Repository = "https://github.com/mobilint/vllm-mblt"
 qwen-asr = [
     "transformers-mblt>=0.7.0",
 ]
-# Serving mobilint/Qwen3-30B-A3B (Mixture-of-Experts). The base requirements now cover it; the extra is kept so
-# existing install commands keep working.
+# Serving mobilint/Qwen3-30B-A3B-aries-rb (Mixture-of-Experts). The base requirements now cover it; the extra is
+# kept so existing install commands keep working.
 qwen3-moe = [
     "transformers-mblt>=0.6.1",
     "mblt-model-zoo[transformers]>=2.11.0",

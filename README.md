@@ -49,7 +49,7 @@ the plugin does not install a fallback handler; logging remains the application'
 - `transformers-mblt >= 0.7.1` and `mblt-model-zoo[transformers] >= 2.11.0`
 - For Qwen3-ASR (`mobilint/Qwen3-ASR-1.7B`), the `qwen-asr` extra, which installs `transformers-mblt >= 0.7.0`:
   `pip install "vllm-mblt[qwen-asr]"`
-- For Qwen3-MoE (`mobilint/Qwen3-30B-A3B`), the `qwen3-moe` extra: `pip install "vllm-mblt[qwen3-moe]"`
+- For Qwen3-MoE (`mobilint/Qwen3-30B-A3B-aries-rb`), the `qwen3-moe` extra: `pip install "vllm-mblt[qwen3-moe]"`
 - A Mobilint NPU environment. If you are not yet a Mobilint customer, please contact
   [tech-support@mobilint.com](mailto:tech-support@mobilint.com).
 
@@ -170,7 +170,7 @@ Qwen3-30B-A3B needs the optional `qwen3-moe` extra, which installs `transformers
 
 ```bash
 pip install "vllm-mblt[qwen3-moe]"
-vllm serve mobilint/Qwen3-30B-A3B --trust-remote-code
+vllm serve mobilint/Qwen3-30B-A3B-aries-rb --trust-remote-code
 ```
 
 Current Mobilint Qwen3-MoE notes:
@@ -289,11 +289,11 @@ vllm serve mobilint/Qwen3-VL-2B-Instruct \
   --model-loader-extra-config '{"dev_no": 0, "core_mode": "global4", "vision_core_mode": "single"}'
 ```
 
-For Mixture-of-Experts models such as `mobilint/Qwen3-30B-A3B`, unprefixed keys are not used. Each MXQ role
-takes its own prefix (`shared_`, `expert_`, `lm_head_`), as in transformers-mblt:
+For Mixture-of-Experts models such as `mobilint/Qwen3-30B-A3B-aries-rb`, unprefixed keys are not used. Each MXQ
+role takes its own prefix (`shared_`, `expert_`, `lm_head_`), as in transformers-mblt:
 
 ```bash
-vllm serve mobilint/Qwen3-30B-A3B \
+vllm serve mobilint/Qwen3-30B-A3B-aries-rb \
   --trust-remote-code \
   --model-loader-extra-config '{"lm_head_target_cores": ["2:0:1"], "num_expert_workers": 16}'
 ```
