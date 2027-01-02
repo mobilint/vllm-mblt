@@ -24,9 +24,6 @@
 
 ### Changed
 
-- The README, the `qwen3-moe` extra's comment and the Qwen3-MoE test name the Mixture-of-Experts release by its
-  current Hugging Face id, `mobilint/Qwen3-30B-A3B-aries-rb`. The unsuffixed `mobilint/Qwen3-30B-A3B` repository was
-  an earlier upload of the same model and has been removed.
 - With prefix caching off, model loading no longer times prefill calls for the prefix-cache cost model, which only
   decides snapshot loads.
 
